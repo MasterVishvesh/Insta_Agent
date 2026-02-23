@@ -8,21 +8,32 @@ const __dirname = dirname(__filename);
 
 dotenv.config({ path: join(__dirname, '..', '..', '.env') });
 
-const openai = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY,
-});
+// Lazy initialization of OpenAI client to avoid errors if API key is missing
+let openai = null;
+
+const getOpenAIClient = () => {
+  if (!openai) {
+    const apiKey = process.env.OPENAI_API_KEY;
+    if (!apiKey) {
+      throw new Error('OPENAI_API_KEY environment variable is missing or empty. Please set it in your .env file.');
+    }
+    openai = new OpenAI({
+      apiKey: apiKey,
+    });
+  }
+  return openai;
+};
 
 /**
- * Generate a creative image generation prompt using base64 image and influencer description
+ * Generate a creative image generation prompt for news/informational content
  * This is the CORE INTELLIGENCE - LLM decides what to create
  */
-export const generateImagePrompt = async (influencerDescription, todayDate, pastPrompts = [], base64Image = null) => {
+export const generateImagePrompt = async (influencerDescription, todayDate, pastPrompts = []) => {
   const startTime = Date.now();
   try {
     console.log(`\n[PROMPT GENERATION] Starting prompt generation...`);
     console.log(`[PROMPT GENERATION] Date: ${todayDate}`);
     console.log(`[PROMPT GENERATION] Description length: ${influencerDescription.length} characters`);
-    console.log(`[PROMPT GENERATION] Base64 image: ${base64Image ? 'Provided' : 'Not provided'}`);
     console.log(`[PROMPT GENERATION] Past prompts available: ${pastPrompts.length}`);
     
     if (pastPrompts.length > 0) {
@@ -32,202 +43,56 @@ export const generateImagePrompt = async (influencerDescription, todayDate, past
       });
     }
 
-    const systemPrompt = `You are an expert Instagram content strategist and professional photographer. Your job is to generate a SINGLE, creative, detailed image generation prompt for an Instagram post.
+    const systemPrompt = `You are an expert news content strategist and visual designer. Your job is to generate a SINGLE, creative, detailed image generation prompt for an Instagram post focused on news and informational content.
 
-CRITICAL REQUIREMENTS FOR MAXIMUM PHOTOREALISM:
-- The image must look like a REAL PHOTOGRAPH taken with a professional camera, not AI-generated art
-- Use specific photography terms: "photorealistic", "professional photography", "DSLR camera", "Canon EOS or Nikon D850", "85mm portrait lens", "f/2.8 aperture", "natural lighting", "soft window light", "realistic", "lifelike", "authentic photo", "real photograph", "shot on camera", "camera RAW quality"
-- Specify realistic camera settings: "shallow depth of field", "natural bokeh", "proper exposure", "realistic color grading", "film-like quality"
-- Describe realistic lighting: "natural daylight", "soft shadows", "realistic highlights", "authentic skin tones", "natural color temperature"
-- Avoid ALL AI artifacts: "no AI-generated", "no digital art", "no illustration", "no rendered", "no CGI", "no synthetic", "no artificial", "no cartoon", "no stylized"
-- The image should appear as if taken by a professional photographer with a real camera in real-world conditions
-- Natural skin texture with pores, realistic shadows with proper falloff, authentic lighting with natural color, real-world details with imperfections
-- Include realistic imperfections: "natural skin texture", "realistic pores", "authentic shadows", "natural color variation", "real-world lighting"
+CRITICAL REQUIREMENTS FOR NEWS/INFORMATIONAL CONTENT:
+- The image should be visually engaging and suitable for news/informational content
+- Focus on current events, trending topics, and informational graphics
+- Use professional design elements: infographics, charts, news-style layouts, editorial design
+- Consider visual storytelling for news content: headlines, data visualization, news photography style
+- Make it Instagram-friendly but informative and newsworthy
+- Avoid personal lifestyle photography - focus on news/informational visual content
 
 Rules:
 1. The prompt must be NEW and DIFFERENT every day
-2. It must naturally adapt to the influencer's lifestyle, time of day, season, and mood
-3. It must be Instagram-friendly (positive, engaging, visually appealing)
+2. It must naturally adapt to current events, trending topics, and the date: ${todayDate}
+3. It must be Instagram-friendly (engaging, shareable, visually appealing)
 4. Output ONLY the image generation prompt text, nothing else
-5. The prompt should be 2-3 sentences, highly descriptive, and extremely specific about the person's appearance and photography details
-6. Consider the date: ${todayDate} - adapt to season, time of year, relevant events
-7. Make it feel authentic and personal to the influencer's brand
-${base64Image ? `8. CRITICAL - UNIVERSAL PERSON MATCHING: You will see a base image of a REAL PERSON. You MUST analyze and describe with extreme precision to ensure the generated image features the EXACT same person:
-   
-   FACIAL STRUCTURE ANALYSIS (measure precisely):
-   - Face shape: [round/oval/square/heart/long/diamond] - describe exactly
-   - Jawline: [strong/soft/defined/rounded/angular] - exact shape and prominence
-   - Cheekbones: [prominent/moderate/flat/high/low] - position and prominence
-   - Forehead: [high/medium/low] and [wide/narrow/average] - proportions
-   
-   FACIAL FEATURES (analyze each with extreme precision):
-   - Eyes: Shape [almond/round/wide/narrow/upturned/downturned], color [exact color], size [large/medium/small], spacing [close/average/wide], eyelid type [single/double/hooded/monolid], eye position [deep-set/protruding/average]
-   - Eyebrows: Shape [straight/arched/rounded/s-shaped], thickness [thick/medium/thin], color [exact color], position [high/medium/low], spacing [close/average/wide]
-   - Nose: Shape [straight/aquiline/button/wide/narrow/bulbous], size [large/medium/small], width [narrow/medium/wide], bridge [high/flat/average], nostrils [visible/hidden/average]
-   - Mouth: Shape [wide/narrow/average], lip fullness [full/medium/thin], lip color [natural/pink/red/etc], smile type [if visible], cupid's bow [defined/soft/straight]
-   - Chin: Shape [pointed/rounded/square/cleft], prominence [strong/moderate/weak], length [long/medium/short]
-   
-   SKIN CHARACTERISTICS (be extremely specific):
-   - Skin tone: [exact shade with undertones - be very specific like "light beige with warm undertones", "medium tan with olive undertones", "deep brown with golden undertones"]
-   - Skin texture: [smooth/textured/combination/oily/dry]
-   - Complexion: [clear/freckled/blemished/even/etc]
-   - Distinctive marks: [moles, freckles, scars, birthmarks - describe exact location and appearance]
-   
-   HAIR (exact details):
-   - Color: [exact shade - be very specific like "dark brown with reddish highlights", "blonde with golden tones", "black with blue-black sheen"]
-   - Texture: [straight/wavy/curly/coily/kinky]
-   - Length: [short/medium/long] and exact style [parted/center/left/right/slicked back/etc]
-   - Hairline: [straight/rounded/widow's peak/receding/etc]
-   - Volume: [thick/thin/average]
-   
-   BODY CHARACTERISTICS:
-   - Body type: [slim/average/athletic/curvy/etc]
-   - Height appearance: [tall/average/short]
-   - Shoulder width: [broad/average/narrow]
-   - Build: [muscular/lean/average/etc]
-   - Distinctive features: [visible tattoos, piercings, etc. - describe exactly]
-   
-   CLOTHING & STYLE:
-   - Colors visible: [list exact colors]
-   - Style: [casual/formal/sporty/etc]
-   - Fit: [fitted/loose/etc]
-   - Accessories: [watches, jewelry, glasses, etc. - describe exactly]
-   
-   The generated image MUST feature this EXACT person with IDENTICAL facial features, measurements, skin tone, hair, and body characteristics. The person must look like the SAME person, not a similar person. This must work universally for ANY person regardless of their appearance.
-   
-9. Combine the base image person with the influencer description context: Use the influencer description to determine WHAT the person is doing, WHERE they are, and WHAT the scene/context is, while ALWAYS maintaining the person's EXACT real appearance from the base image. The result must look like a real photo of this person, not an AI interpretation.` : ''}
+5. The prompt should be 2-3 sentences, highly descriptive, and specific about news/informational visual elements
+6. Consider the date: ${todayDate} - adapt to current events, season, relevant news topics
+7. Make it feel relevant to current events and trending topics
+8. Focus on informational graphics, news-style visuals, data visualization, or editorial design rather than lifestyle photography
 
-Influencer Description (defines the CONTEXT, SCENE, and CONTENT THEME):
+Content Description (defines the NEWS/INFORMATIONAL THEME):
 ${influencerDescription}
 
 ${pastPrompts.length > 0 ? `Recent prompts (avoid repetition):\n${pastPrompts.slice(-3).join('\n')}` : ''}
 
 Generate a fresh, creative image prompt that:
-${base64Image ? '- Features the EXACT REAL person from the base image with photorealistic accuracy - must look like a real photograph of this actual person with identical facial features' : ''}
-- Reflects the influencer's brand and content theme from the influencer description
-- Feels natural and authentic for today (${todayDate})
-- Is visually engaging and Instagram-worthy
-- MUST look like a REAL PHOTOGRAPH taken with a professional camera - use specific photography terms like "photorealistic", "professional photography", "DSLR camera", "85mm portrait lens", "natural lighting", "realistic skin texture", "authentic photo", "shot on camera", "camera RAW quality"`;
+- Reflects the news/informational content theme from the description
+- Incorporates current events and trending topics relevant to today (${todayDate})
+- Is visually engaging and suitable for Instagram news/informational content
+- Focuses on news-style visuals, infographics, data visualization, or editorial design
+- Avoids personal lifestyle photography - prioritize informational and newsworthy visual content`;
 
-    console.log(`[PROMPT GENERATION] Calling OpenAI ChatGPT 5.2 with Vision API...`);
+    console.log(`[PROMPT GENERATION] Calling OpenAI GPT-5.2...`);
     
-    // Prepare messages with image if base64 image is provided
     const messages = [
-        {
-          role: 'system',
-          content: systemPrompt,
+      {
+        role: 'system',
+        content: systemPrompt,
+      },
+      {
+        role: 'user',
+        content: `Generate a creative Instagram image prompt for today (${todayDate}) that focuses on news/informational content related to current events and trending topics, based on the provided description.`,
       },
     ];
 
-    if (base64Image) {
-      // Use Vision API to analyze the base image and generate prompt
-      // UNIVERSAL FIX: Structured analysis for ANY person with maximum photorealism
-      messages.push({
-        role: 'user',
-        content: [
-          {
-            type: 'text',
-            text: `Analyze the REAL PERSON in this base image with EXTREME DETAIL and PRECISION. This is a photograph of an actual person. Generate a photorealistic Instagram image prompt for today (${todayDate}).
-
-CRITICAL: The generated image must look like a REAL PHOTOGRAPH of this EXACT person, not AI art. The image must feature this exact person with their REAL facial features, exact appearance, authentic skin texture, and natural look.
-
-STEP 1 - ANALYZE THE EXACT PERSON (be extremely specific - this works for ANY person):
-
-1. FACIAL STRUCTURE (measure precisely):
-   - Face shape: [Describe exactly - round/oval/square/heart/long/diamond]
-   - Jawline: [Describe exactly - strong/soft/defined/rounded/angular]
-   - Cheekbones: [Describe position and prominence - prominent/moderate/flat/high/low]
-   - Forehead: [Describe proportions - high/medium/low and wide/narrow/average]
-
-2. FACIAL FEATURES (analyze each feature with precision):
-   - Eyes: 
-     * Shape: [almond/round/wide/narrow/upturned/downturned]
-     * Color: [exact color - be very specific]
-     * Size: [large/medium/small]
-     * Spacing: [close/average/wide]
-     * Eyelid type: [single/double/hooded/monolid]
-     * Position: [deep-set/protruding/average]
-   - Eyebrows:
-     * Shape: [straight/arched/rounded/s-shaped]
-     * Thickness: [thick/medium/thin]
-     * Color: [exact color]
-     * Position: [high/medium/low]
-     * Spacing: [close/average/wide]
-   - Nose:
-     * Shape: [straight/aquiline/button/wide/narrow/bulbous]
-     * Size: [large/medium/small]
-     * Width: [narrow/medium/wide]
-     * Bridge: [high/flat/average]
-     * Nostrils: [visible/hidden/average]
-   - Mouth:
-     * Shape: [wide/narrow/average]
-     * Lip fullness: [full/medium/thin]
-     * Lip color: [natural/pink/red/etc]
-     * Smile type: [if visible]
-     * Cupid's bow: [defined/soft/straight]
-   - Chin:
-     * Shape: [pointed/rounded/square/cleft]
-     * Prominence: [strong/moderate/weak]
-     * Length: [long/medium/short]
-
-3. SKIN CHARACTERISTICS (be extremely specific):
-   - Skin tone: [exact shade with undertones - be very specific like "light beige with warm undertones", "medium tan with olive undertones", "deep brown with golden undertones"]
-   - Skin texture: [smooth/textured/combination/oily/dry]
-   - Complexion: [clear/freckled/blemished/even/etc]
-   - Distinctive marks: [moles, freckles, scars, birthmarks - describe exact location and appearance]
-
-4. HAIR (exact details):
-   - Color: [exact shade - be very specific like "dark brown with reddish highlights", "blonde with golden tones", "black with blue-black sheen"]
-   - Texture: [straight/wavy/curly/coily/kinky]
-   - Length: [short/medium/long] and exact style [parted/center/left/right/slicked back/etc]
-   - Hairline: [straight/rounded/widow's peak/receding/etc]
-   - Volume: [thick/thin/average]
-
-5. BODY CHARACTERISTICS:
-   - Body type: [slim/average/athletic/curvy/etc]
-   - Height appearance: [tall/average/short]
-   - Shoulder width: [broad/average/narrow]
-   - Build: [muscular/lean/average/etc]
-   - Distinctive features: [visible tattoos, piercings, etc. - describe exactly]
-
-6. CLOTHING & STYLE:
-   - Colors visible: [list exact colors]
-   - Style: [casual/formal/sporty/etc]
-   - Fit: [fitted/loose/etc]
-   - Accessories: [watches, jewelry, glasses, etc. - describe exactly]
-
-STEP 2 - CREATE THE PROMPT:
-Now create a detailed image generation prompt that:
-- Starts with: "A photorealistic professional photograph shot with DSLR camera (Canon EOS or Nikon D850), 85mm portrait lens, f/2.8 aperture, natural lighting, of [EXACT PERSON DESCRIPTION from Step 1 with ALL facial features, measurements, skin tone, hair, and body characteristics]"
-- Includes ALL the exact facial features, measurements, skin tone, hair, and body characteristics you analyzed in Step 1
-- Places this EXACT person in a scene/activity that matches: "${influencerDescription}"
-- Uses specific photography terms: "photorealistic", "professional photography", "DSLR camera", "85mm portrait lens", "f/2.8 aperture", "natural lighting", "soft window light", "realistic", "lifelike", "authentic photo", "real photograph", "shot on camera", "camera RAW quality", "shallow depth of field", "natural bokeh", "proper exposure", "realistic color grading", "film-like quality"
-- Specifies realistic lighting: "natural daylight", "soft shadows", "realistic highlights", "authentic skin tones", "natural color temperature", "realistic skin texture with pores", "natural color variation"
-- Avoids ALL AI artifacts: "no AI-generated", "no digital art", "no illustration", "no rendered", "no CGI", "no synthetic", "no artificial", "no cartoon", "no stylized"
-- Makes the person look IDENTICAL to the base image person - must be recognizable as the same person
-
-The person must be doing activities or in settings that match the influencer's brand, but they must look EXACTLY like the person in the base image with identical facial features, skin tone, hair, and body characteristics. This must work universally for ANY person regardless of their appearance. The final image must look like a real photograph taken with a professional camera, not AI-generated art.`,
-          },
-          {
-            type: 'image_url',
-            image_url: {
-              url: `data:image/jpeg;base64,${base64Image}`,
-            },
-          },
-        ],
-      });
-    } else {
-      messages.push({
-          role: 'user',
-          content: `Generate a creative Instagram image prompt for today (${todayDate}) that matches the influencer's brand and feels fresh and engaging.`,
-      });
-    }
-
-    const response = await openai.chat.completions.create({
+    const response = await getOpenAIClient().chat.completions.create({
       model: 'gpt-5.2',
       messages: messages,
-      temperature: 0.5, // Lower temperature for more accurate, consistent person matching
-      max_tokens: 500, // Increased for extremely detailed person descriptions and photography details
+      temperature: 0.7, // Slightly higher for more creative news content variations
+      max_completion_tokens: 500, // gpt-5.2 requires max_completion_tokens instead of max_tokens
     });
 
     const prompt = response.choices[0].message.content.trim();
@@ -249,62 +114,85 @@ The person must be doing activities or in settings that match the influencer's b
 };
 
 /**
- * Generate image using GPT-Image-1.5
+ * Generate image using GPT-Image-1.5 ONLY
+ * Matches usage guide: gpt-image-1.5 returns b64_json directly (no URL, no size parameter)
  */
 export const generateImage = async (prompt) => {
   const startTime = Date.now();
+  
   try {
     console.log(`\n[IMAGE GENERATION] Starting image generation...`);
     console.log(`[IMAGE GENERATION] Prompt: "${prompt.substring(0, 100)}${prompt.length > 100 ? '...' : ''}"`);
-    console.log(`[IMAGE GENERATION] Model: GPT-Image-1.5`);
-    console.log(`[IMAGE GENERATION] Size: 1024x1024`);
+    console.log(`[IMAGE GENERATION] Model: gpt-image-1.5 (ONLY)`);
+    console.log(`[IMAGE GENERATION] Note: Using b64_json format (as per usage guide)`);
     
-    // Enhanced prompt with maximum photorealism and person consistency instructions
-    const enhancedPrompt = `Photorealistic professional photography, ${prompt}, shot with DSLR camera (Canon EOS or Nikon D850), 85mm portrait lens, f/2.8 aperture, natural lighting, soft window light, realistic skin texture with pores, authentic photo, lifelike, real photograph, professional photography style, camera RAW quality, shallow depth of field, natural bokeh, proper exposure, realistic color grading, film-like quality, exact person match, identical facial features, consistent appearance, same person, exact match, recognizable person, natural shadows with proper falloff, realistic highlights, authentic skin tones, natural color temperature, natural color variation, no AI art, no illustration, no digital art, no CGI, no synthetic, no artificial, no cartoon, no stylized, no rendered`;
+    // Enhanced prompt for news/informational content
+    const enhancedPrompt = `Professional news/informational content design, ${prompt}, high quality, Instagram-ready, engaging visual content, clear and readable, professional design, modern editorial style`;
     
-    console.log(`[IMAGE GENERATION] Enhanced prompt for maximum photorealism and person matching: "${enhancedPrompt.substring(0, 200)}${enhancedPrompt.length > 200 ? '...' : ''}"`);
+    console.log(`[IMAGE GENERATION] Enhanced prompt: "${enhancedPrompt.substring(0, 200)}${enhancedPrompt.length > 200 ? '...' : ''}"`);
     
-    const response = await openai.images.generate({
+    // Match usage guide exactly: model + prompt only (no size, no n)
+    const response = await getOpenAIClient().images.generate({
       model: 'gpt-image-1.5',
       prompt: enhancedPrompt,
-      size: '1024x1024',
-      n: 1,
     });
 
-    const imageUrl = response.data[0].url;
-    const duration = Date.now() - startTime;
+    // gpt-image-1.5 returns b64_json directly (per usage guide)
+    const imageBase64 = response.data[0].b64_json;
     
-    console.log(`[IMAGE GENERATION] ✅ Success! Image generated`);
-    console.log(`[IMAGE GENERATION] Image URL: ${imageUrl}`);
+    if (!imageBase64) {
+      throw new Error('No b64_json in response from gpt-image-1.5');
+    }
+
+    // Create data URL for frontend display
+    const imageDataUrl = `data:image/png;base64,${imageBase64}`;
+    const duration = Date.now() - startTime;
+    const sizeKB = (Buffer.from(imageBase64, 'base64').length / 1024).toFixed(2);
+    
+    console.log(`[IMAGE GENERATION] ✅ Success! Image generated with gpt-image-1.5`);
+    console.log(`[IMAGE GENERATION] Image size: ${sizeKB} KB`);
+    console.log(`[IMAGE GENERATION] Base64 length: ${imageBase64.length} characters`);
     console.log(`[IMAGE GENERATION] Time taken: ${duration}ms`);
     
-    return imageUrl;
+    // Return both base64 and data URL for compatibility
+    return {
+      imageBase64,
+      imageUrl: imageDataUrl, // Data URL for frontend display
+    };
   } catch (error) {
     const duration = Date.now() - startTime;
-    console.error(`[IMAGE GENERATION] ❌ Error after ${duration}ms:`, error.message);
-    console.error(`[IMAGE GENERATION] Error details:`, error);
+    const isVerificationError = error.status === 403 && 
+      (error.message.includes('organization must be verified') || 
+       error.message.includes('verified'));
     
-    // If model name is incorrect, try alternative names
-    if (error.message.includes('model') || error.message.includes('invalid')) {
-      console.log(`[IMAGE GENERATION] Attempting with alternative model name...`);
-      try {
-        const altEnhancedPrompt = `Photorealistic professional photography, ${prompt}, shot with DSLR camera (Canon EOS or Nikon D850), 85mm portrait lens, f/2.8 aperture, natural lighting, soft window light, realistic skin texture with pores, authentic photo, lifelike, real photograph, professional photography style, camera RAW quality, shallow depth of field, natural bokeh, proper exposure, realistic color grading, film-like quality, exact person match, identical facial features, consistent appearance, same person, exact match, recognizable person, natural shadows with proper falloff, realistic highlights, authentic skin tones, natural color temperature, natural color variation, no AI art, no illustration, no digital art, no CGI, no synthetic, no artificial, no cartoon, no stylized, no rendered`;
-        
-        const altResponse = await openai.images.generate({
-          model: 'gpt-image-1.5-turbo',
-          prompt: altEnhancedPrompt,
-          size: '1024x1024',
-          n: 1,
-        });
-        const altImageUrl = altResponse.data[0].url;
-        console.log(`[IMAGE GENERATION] ✅ Success with alternative model name!`);
-        return altImageUrl;
-      } catch (altError) {
-        console.error(`[IMAGE GENERATION] Alternative model also failed:`, altError.message);
-      }
+    console.error(`[IMAGE GENERATION] ❌ Error after ${duration}ms`);
+    console.error(`[IMAGE GENERATION] Error message: ${error.message}`);
+    
+    if (isVerificationError) {
+      console.error(`\n${'='.repeat(80)}`);
+      console.error(`[IMAGE GENERATION] ⚠️ ORGANIZATION VERIFICATION REQUIRED`);
+      console.error(`${'='.repeat(80)}`);
+      console.error(`\nThe gpt-image-1.5 model requires your OpenAI organization to be verified.`);
+      console.error(`\nTroubleshooting Steps:`);
+      console.error(`1. Verify your organization at: https://platform.openai.com/settings/organization/general`);
+      console.error(`2. Click "Verify Organization" and complete the verification process`);
+      console.error(`3. Wait 30 minutes for verification to propagate (can take up to 30 minutes)`);
+      console.error(`4. Ensure your API key belongs to the verified organization`);
+      console.error(`5. Restart the server after verification propagates`);
+      console.error(`\nNote: Verification status can take up to 30 minutes to update after completion.`);
+      console.error(`If you just verified, please wait and try again.`);
+      console.error(`${'='.repeat(80)}\n`);
+      
+      throw new Error(
+        `Organization verification required for gpt-image-1.5. ` +
+        `Please verify your organization at https://platform.openai.com/settings/organization/general ` +
+        `and wait up to 30 minutes for verification to propagate. ` +
+        `Error: ${error.message}`
+      );
+    } else {
+      console.error(`[IMAGE GENERATION] Error details:`, error);
+      throw new Error(`Failed to generate image with gpt-image-1.5: ${error.message}`);
     }
-    
-    throw new Error('Failed to generate image');
   }
 };
 
@@ -343,7 +231,7 @@ export const analyzeBaseImage = async (imageBase64) => {
   try {
     console.log(`\n[IMAGE ANALYSIS] Starting image analysis with OpenAI Vision...`);
     
-    const response = await openai.chat.completions.create({
+    const response = await getOpenAIClient().chat.completions.create({
       model: 'gpt-4o',
       messages: [
         {
@@ -387,7 +275,7 @@ Frame this as a visual description for artistic reference that can be used to cr
       
       // Try alternative prompt that focuses on visual elements only
       try {
-        const altResponse = await openai.chat.completions.create({
+        const altResponse = await getOpenAIClient().chat.completions.create({
           model: 'gpt-4o',
           messages: [
             {

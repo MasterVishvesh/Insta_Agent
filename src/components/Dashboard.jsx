@@ -6,10 +6,6 @@ import { FaInstagram, FaCheckCircle, FaEdit, FaPause, FaPlay, FaExternalLinkAlt,
 function Dashboard() {
   const { user, logout } = useAuth()
   const [description, setDescription] = useState('')
-  const [baseImageDescription, setBaseImageDescription] = useState('')
-  const [baseImage, setBaseImage] = useState(null)
-  const [baseImagePreview, setBaseImagePreview] = useState(null)
-  const [isUploadingImage, setIsUploadingImage] = useState(false)
   const [caption, setCaption] = useState('☀️ Morning zen!! Starting the day with some peaceful rooftop yoga. Breathe in positivity! 🧘‍♀️')
   const [hashtags, setHashtags] = useState('#SunriseYoga #MindfulMorning #FitnessJourney')
   const [isConnected, setIsConnected] = useState(true)
@@ -18,7 +14,6 @@ function Dashboard() {
   const [progress, setProgress] = useState(0)
   const [isEditingCaption, setIsEditingCaption] = useState(false)
   const [isEditingDescription, setIsEditingDescription] = useState(false)
-  const [isEditingBaseImage, setIsEditingBaseImage] = useState(false)
   const [isLoading, setIsLoading] = useState(true)
   const [isGenerating, setIsGenerating] = useState(false)
   const [latestContent, setLatestContent] = useState(null)
@@ -34,11 +29,6 @@ function Dashboard() {
       setIsLoading(true)
       const descData = await api.getDescription()
       setDescription(descData.description || '')
-      setBaseImageDescription(descData.baseImageDescription || '')
-      if (descData.baseImage) {
-        setBaseImage(descData.baseImage)
-        setBaseImagePreview(`data:image/jpeg;base64,${descData.baseImage}`)
-      }
       setFirstImageGenerated(descData.firstImageGenerated || false)
 
       // Load latest content
@@ -70,141 +60,6 @@ function Dashboard() {
     }
   }
 
-  const handleSaveBaseImageDescription = async () => {
-    try {
-      await api.updateBaseImageDescription(baseImageDescription)
-      setIsEditingBaseImage(false)
-      alert('Base image description saved successfully!')
-    } catch (error) {
-      alert('Failed to save base image description: ' + error.message)
-    }
-  }
-
-  // Helper function to compress/resize image
-  const compressImage = (file, maxWidth = 800, maxHeight = 800, quality = 0.7) => {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader()
-      reader.onload = (e) => {
-        const img = new Image()
-        img.onload = () => {
-          const canvas = document.createElement('canvas')
-          let width = img.width
-          let height = img.height
-
-          // Calculate new dimensions
-          if (width > height) {
-            if (width > maxWidth) {
-              height = (height * maxWidth) / width
-              width = maxWidth
-            }
-          } else {
-            if (height > maxHeight) {
-              width = (width * maxHeight) / height
-              height = maxHeight
-            }
-          }
-
-          canvas.width = width
-          canvas.height = height
-
-          const ctx = canvas.getContext('2d')
-          ctx.drawImage(img, 0, 0, width, height)
-
-          // Convert to base64 with compression
-          canvas.toBlob(
-            (blob) => {
-              const reader = new FileReader()
-              reader.onload = () => {
-                const result = reader.result
-                // Log size for debugging
-                const sizeMB = (result.length / 1024 / 1024).toFixed(2)
-                console.log(`[Image Compression] Original: ${(file.size / 1024 / 1024).toFixed(2)}MB, Compressed: ${sizeMB}MB`)
-                resolve(result)
-              }
-              reader.onerror = reject
-              reader.readAsDataURL(blob)
-            },
-            'image/jpeg',
-            quality
-          )
-        }
-        img.onerror = reject
-        img.src = e.target.result
-      }
-      reader.onerror = reject
-      reader.readAsDataURL(file)
-    })
-  }
-
-  const handleImageUpload = async (event) => {
-    const file = event.target.files[0]
-    if (!file) return
-
-    // Validate file type
-    if (!file.type.startsWith('image/')) {
-      alert('Please upload an image file')
-      return
-    }
-
-    // Validate file size (max 20MB before compression)
-    if (file.size > 20 * 1024 * 1024) {
-      alert('Image size must be less than 20MB')
-      return
-    }
-
-    try {
-      setIsUploadingImage(true)
-      
-      // Clear old description when uploading new image
-      setBaseImageDescription('')
-      
-      // Compress and resize image before converting to base64 (more aggressive compression)
-      const compressedBase64 = await compressImage(file, 800, 800, 0.7)
-      
-      // Check final size
-      const base64Size = compressedBase64.length
-      const sizeMB = (base64Size / 1024 / 1024).toFixed(2)
-      console.log(`[Upload] Final base64 size: ${sizeMB}MB`)
-      
-      if (base64Size > 50 * 1024 * 1024) {
-        alert(`Image is still too large after compression (${sizeMB}MB). Please try a smaller image.`)
-        setIsUploadingImage(false)
-        return
-      }
-      
-      setBaseImagePreview(compressedBase64)
-      
-      // Upload to server with auto-description generation (always regenerate description for new image)
-      console.log('[Frontend] Uploading NEW image to server...');
-      console.log('[Frontend] Image preview (first 100 chars):', compressedBase64.substring(0, 100));
-      
-      const result = await api.uploadBaseImage(compressedBase64, true)
-      
-      if (result.success) {
-        // Clear old image and set new one
-        const newBase64Data = compressedBase64.split(',')[1]; // Store without data URL prefix
-        setBaseImage(newBase64Data);
-        console.log('[Frontend] ✅ New image saved locally');
-        console.log('[Frontend] New image preview (first 100 chars):', newBase64Data.substring(0, 100));
-        
-        // Always update description if provided, even if empty (to clear old one)
-        if (result.description && result.description.trim()) {
-          setBaseImageDescription(result.description)
-          alert('Base image uploaded successfully! New image will be used for all future generations.')
-        } else {
-          // If description generation failed, clear it
-          setBaseImageDescription('')
-          alert('Base image uploaded successfully! New image will be used for all future generations.')
-        }
-      }
-    } catch (error) {
-      alert('Failed to upload image: ' + error.message)
-      setBaseImagePreview(null)
-      setBaseImageDescription('') // Clear description on error
-    } finally {
-      setIsUploadingImage(false)
-    }
-  }
 
   const handleGenerateContent = async () => {
     try {
@@ -421,73 +276,6 @@ function Dashboard() {
                     <span>Edit</span>
                   </button>
                 </div>
-              </div>
-            )}
-            </div>
-
-            {/* Base Image Upload Card */}
-            <div className="bg-white border border-gray-200 rounded-xl shadow-sm p-6">
-              <h2 className="text-xl font-semibold text-gray-900 mb-2">Base Image</h2>
-              <p className="text-sm text-gray-500 mb-4">Upload an image of the person who should appear in all generated images. The system will automatically analyze and use it for image generation.</p>
-            
-            {isLoading ? (
-              <div className="flex items-center justify-center h-32">
-                <FaSpinner className="animate-spin text-2xl text-purple-500" />
-              </div>
-            ) : (
-              <div className="space-y-4">
-                {/* Image Upload Section */}
-                <div>
-                  {baseImagePreview ? (
-                    <div className="mb-4">
-                      <div className="relative w-full aspect-square max-w-xs mx-auto mb-3 rounded-lg overflow-hidden border-2 border-gray-200">
-                        <img
-                          src={baseImagePreview}
-                          alt="Base image preview"
-                          className="w-full h-full object-cover"
-                        />
-                      </div>
-                      <button
-                        onClick={() => {
-                          setBaseImagePreview(null)
-                          setBaseImage(null)
-                        }}
-                        className="w-full px-4 py-2 bg-red-500 hover:bg-red-600 text-white rounded-lg text-sm font-medium"
-                      >
-                        Remove Image
-                      </button>
-                    </div>
-                  ) : (
-                    <label className="flex flex-col items-center justify-center w-full h-48 border-2 border-gray-300 border-dashed rounded-lg cursor-pointer bg-gray-50 hover:bg-gray-100 transition-colors">
-                      <div className="flex flex-col items-center justify-center pt-5 pb-6">
-                        {isUploadingImage ? (
-                          <>
-                            <FaSpinner className="animate-spin text-3xl text-purple-500 mb-2" />
-                            <p className="text-sm text-gray-500">Uploading and analyzing image...</p>
-                          </>
-                        ) : (
-                          <>
-                            <svg className="w-10 h-10 mb-3 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
-                            </svg>
-                            <p className="mb-2 text-sm text-gray-500">
-                              <span className="font-semibold">Click to upload</span> or drag and drop
-                            </p>
-                            <p className="text-xs text-gray-500">PNG, JPG, GIF up to 10MB</p>
-                          </>
-                        )}
-                      </div>
-                      <input
-                        type="file"
-                        className="hidden"
-                        accept="image/*"
-                        onChange={handleImageUpload}
-                        disabled={isUploadingImage}
-                      />
-                    </label>
-                  )}
-                </div>
-
               </div>
             )}
             </div>

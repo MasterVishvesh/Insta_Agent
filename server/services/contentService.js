@@ -1,5 +1,5 @@
 import { pool } from '../config/database.js';
-import { generateImagePrompt, generateImage, downloadImageAsBase64 } from './openaiService.js';
+import { generateImagePrompt, generateImage } from './openaiService.js';
 
 /**
  * Check if user needs new content today
@@ -79,11 +79,10 @@ export const generateContentForUser = async (userId) => {
       return { success: false, message: checkResult.reason };
     }
 
-    // Get user info - Always fetch fresh data from database to ensure we have the latest image
+    // Get user info - Only fetch influencer description
     console.log(`[CONTENT GENERATION] Fetching user information...`);
-    console.log(`[CONTENT GENERATION] ⚠️  Fetching LATEST data from database (including most recent base_image)...`);
     const userResult = await pool.query(
-      'SELECT influencer_description, base_image, updated_at FROM users WHERE id = $1',
+      'SELECT influencer_description FROM users WHERE id = $1',
       [userId]
     );
 
@@ -93,7 +92,6 @@ export const generateContentForUser = async (userId) => {
     }
 
     const user = userResult.rows[0];
-    console.log(`[CONTENT GENERATION] Database record last updated: ${user.updated_at || 'N/A'}`);
     if (!user.influencer_description) {
       console.log(`[CONTENT GENERATION] ❌ Influencer description not set`);
       return { success: false, message: 'Influencer description not set' };
@@ -101,22 +99,6 @@ export const generateContentForUser = async (userId) => {
 
     console.log(`[CONTENT GENERATION] ✅ User found`);
     console.log(`[CONTENT GENERATION] Description preview: "${user.influencer_description.substring(0, 100)}${user.influencer_description.length > 100 ? '...' : ''}"`);
-    
-    if (user.base_image) {
-      console.log(`\n${'='.repeat(80)}`);
-      console.log(`[CONTENT GENERATION] 📸 BASE IMAGE DETECTED`);
-      console.log(`${'='.repeat(80)}`);
-      console.log(`[CONTENT GENERATION] Base64 image available - will be sent to ChatGPT 5.2 for analysis`);
-      console.log(`[CONTENT GENERATION] Base image size: ${(user.base_image.length / 1024).toFixed(2)} KB (base64)`);
-      console.log(`[CONTENT GENERATION] Base image preview (first 100 chars): ${user.base_image.substring(0, 100)}...`);
-      console.log(`[CONTENT GENERATION] Base image preview (last 100 chars): ...${user.base_image.substring(user.base_image.length - 100)}`);
-      console.log(`[CONTENT GENERATION] ⚠️  IMPORTANT: This is the CURRENT/LATEST image from database`);
-      console.log(`[CONTENT GENERATION] ⚠️  If you uploaded a new image, this should be the NEW one, not the old one`);
-      console.log(`[CONTENT GENERATION] ⚠️  Database last updated: ${user.updated_at || 'N/A'}`);
-      console.log(`${'='.repeat(80)}\n`);
-    } else {
-      console.log(`[CONTENT GENERATION] ⚠️  No base image - images will be generated without person reference`);
-    }
 
     const today = new Date().toISOString().split('T')[0];
     const todayFormatted = new Date().toLocaleDateString('en-US', {
@@ -134,17 +116,17 @@ export const generateContentForUser = async (userId) => {
     const pastPrompts = await getPastPrompts(userId);
     console.log(`[CONTENT GENERATION] Found ${pastPrompts.length} past prompts`);
 
-    // Generate prompt using LLM with base64 image and influencer description
+    // Generate prompt using LLM with only influencer description (no base image)
     const prompt = await generateImagePrompt(
       user.influencer_description,
       todayFormatted,
-      pastPrompts,
-      user.base_image || null  // Send base64 image directly instead of description
+      pastPrompts
     );
 
-    // Generate image
-    const imageUrl = await generateImage(prompt);
-    const imageBase64 = await downloadImageAsBase64(imageUrl);
+    // Generate image - returns { imageBase64, imageUrl } (data URL)
+    const imageResult = await generateImage(prompt);
+    const imageBase64 = imageResult.imageBase64;
+    const imageUrl = imageResult.imageUrl; // Data URL for display
 
     // Save to database
     const contentType = checkResult.type || 'preview';

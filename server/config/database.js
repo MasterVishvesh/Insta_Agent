@@ -1,1 +1,132 @@
+import pg from 'pg';
+import dotenv from 'dotenv';
+import { fileURLToPath } from 'url';
+import { dirname, join } from 'path';
 
+const { Pool } = pg;
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
+
+// Load environment variables
+dotenv.config({ path: join(__dirname, '..', '..', '.env') });
+
+// Create connection pool
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  // Optional: Add connection pool settings
+  max: 20, // Maximum number of clients in the pool
+  idleTimeoutMillis: 30000, // Close idle clients after 30 seconds
+  connectionTimeoutMillis: 2000, // Return an error after 2 seconds if connection cannot be established
+});
+
+// Test connection
+pool.on('connect', () => {
+  console.log('✅ Connected to PostgreSQL database');
+});
+
+pool.on('error', (err) => {
+  console.error('❌ Unexpected error on idle client', err);
+  process.exit(-1);
+});
+
+/**
+ * Initialize database - creates all tables, constraints, and indexes
+ */
+export const initializeDatabase = async () => {
+  try {
+    console.log('\n📊 Initializing database schema...\n');
+
+    // Create users table
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS users (
+        id SERIAL PRIMARY KEY,
+        full_name VARCHAR(255) NOT NULL,
+        username VARCHAR(100) UNIQUE NOT NULL,
+        email VARCHAR(255) UNIQUE NOT NULL,
+        password_hash VARCHAR(255) NOT NULL,
+        influencer_description TEXT,
+        base_image TEXT,
+        base_image_description TEXT,
+        first_image_generated BOOLEAN DEFAULT FALSE,
+        last_generated_date DATE,
+        status VARCHAR(50) DEFAULT 'active',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    console.log('✅ Users table created/verified');
+
+    // Create content_history table
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS content_history (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        date DATE NOT NULL,
+        prompt TEXT,
+        image_url TEXT,
+        image_base64 TEXT,
+        type VARCHAR(50) DEFAULT 'preview',
+        status VARCHAR(50) DEFAULT 'pending',
+        posted_at TIMESTAMP,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(user_id, date)
+      );
+    `);
+    console.log('✅ Content history table created/verified');
+
+    // Create indexes for better performance
+    await pool.query(`
+      CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+    `);
+    console.log('✅ Index on users.email created/verified');
+
+    await pool.query(`
+      CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
+    `);
+    console.log('✅ Index on users.username created/verified');
+
+    await pool.query(`
+      CREATE INDEX IF NOT EXISTS idx_users_status ON users(status);
+    `);
+    console.log('✅ Index on users.status created/verified');
+
+    await pool.query(`
+      CREATE INDEX IF NOT EXISTS idx_content_history_user_id ON content_history(user_id);
+    `);
+    console.log('✅ Index on content_history.user_id created/verified');
+
+    await pool.query(`
+      CREATE INDEX IF NOT EXISTS idx_content_history_date ON content_history(date);
+    `);
+    console.log('✅ Index on content_history.date created/verified');
+
+    await pool.query(`
+      CREATE INDEX IF NOT EXISTS idx_content_history_user_date ON content_history(user_id, date);
+    `);
+    console.log('✅ Composite index on content_history(user_id, date) created/verified');
+
+    // Verify tables exist
+    const tablesCheck = await pool.query(`
+      SELECT table_name 
+      FROM information_schema.tables 
+      WHERE table_schema = 'public' 
+      AND table_name IN ('users', 'content_history');
+    `);
+
+    if (tablesCheck.rows.length === 2) {
+      console.log('\n✅ Database tables initialized successfully');
+      console.log(`   - Found ${tablesCheck.rows.length} tables: ${tablesCheck.rows.map(r => r.table_name).join(', ')}`);
+    } else {
+      throw new Error('Failed to verify all tables were created');
+    }
+
+    return true;
+  } catch (error) {
+    console.error('❌ Error initializing database:', error.message);
+    console.error('Error details:', error);
+    throw error;
+  }
+};
+
+// Export pool for use in other modules
+export { pool };
