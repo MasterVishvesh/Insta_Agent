@@ -1,11 +1,16 @@
 import { pool } from '../config/database.js';
-import { generateImagePrompt, generateImage } from './openaiService.js';
+import { generateImagePrompt, generateImage, generateCaptionAndHashtags, generatePromptCaptionAndHashtags } from './openaiService.js';
+import { appendToLogFile, formatLogEntry } from '../utils/logger.js';
+
+// In-memory counter for ALLOW_DAILY_GENERATIONS: key = `${userId}:${date}`, value = count
+const dailyGenerationCounts = new Map();
 
 /**
  * Check if user needs new content today
- * This is the TIME LOGIC - system decides when to act
+ * @param {number} userId
+ * @param {boolean} [consumeSlot=true] - If false, only check without consuming daily slot (for "generate prompt only" step)
  */
-export const shouldGenerateNewContent = async (userId) => {
+export const shouldGenerateNewContent = async (userId, consumeSlot = true) => {
   try {
     const result = await pool.query(
       'SELECT last_generated_date, first_image_generated FROM users WHERE id = $1',
@@ -22,16 +27,24 @@ export const shouldGenerateNewContent = async (userId) => {
       ? new Date(user.last_generated_date).toISOString().split('T')[0]
       : null;
 
-    // First time - generate preview only
+    const dailyLimit = parseInt(process.env.ALLOW_DAILY_GENERATIONS || '0', 10);
+    if (dailyLimit > 0) {
+      const key = `${userId}:${today}`;
+      const count = dailyGenerationCounts.get(key) || 0;
+      if (count < dailyLimit) {
+        if (consumeSlot) dailyGenerationCounts.set(key, count + 1);
+        const type = !user.first_image_generated ? 'preview' : 'post';
+        return { shouldGenerate: true, type, reason: `Testing: ${count + 1}/${dailyLimit} today` };
+      }
+      return { shouldGenerate: false, reason: `Daily limit reached (${dailyLimit} per day for testing)` };
+    }
+
     if (!user.first_image_generated) {
       return { shouldGenerate: true, type: 'preview', reason: 'First image generation' };
     }
-
-    // Check if new day
     if (!lastDate || today > lastDate) {
       return { shouldGenerate: true, type: 'post', reason: 'New day detected' };
     }
-
     return { shouldGenerate: false, reason: 'Content already generated for today' };
   } catch (error) {
     console.error('Error checking content generation:', error);
@@ -40,9 +53,9 @@ export const shouldGenerateNewContent = async (userId) => {
 };
 
 /**
- * Get past prompts for context (to avoid repetition)
+ * Get past prompts for context (to avoid repetition). Fetches up to 50 so the LLM can avoid repeating any of them.
  */
-const getPastPrompts = async (userId, limit = 5) => {
+const getPastPrompts = async (userId, limit = 50) => {
   try {
     const result = await pool.query(
       'SELECT prompt FROM content_history WHERE user_id = $1 ORDER BY date DESC LIMIT $2',
@@ -52,6 +65,270 @@ const getPastPrompts = async (userId, limit = 5) => {
   } catch (error) {
     console.error('Error fetching past prompts:', error);
     return [];
+  }
+};
+
+/**
+ * Get past captions for this user so the new caption is different every time (e.g. for 24h posts).
+ */
+const getPastCaptions = async (userId, limit = 30) => {
+  try {
+    const result = await pool.query(
+      'SELECT caption FROM content_history WHERE user_id = $1 AND caption IS NOT NULL AND caption != \'\' ORDER BY date DESC LIMIT $2',
+      [userId, limit]
+    );
+    return result.rows.map((row) => row.caption);
+  } catch (error) {
+    console.error('Error fetching past captions:', error);
+    return [];
+  }
+};
+
+/**
+ * Generate prompt only (no image, no DB write). For user to review before approving image generation.
+ * Does not consume daily slot; slot is consumed on approveAndGenerateImage.
+ */
+export const generatePromptOnly = async (userId) => {
+  const requestTime = new Date().toISOString();
+  try {
+    appendToLogFile('prompt-generation.log', formatLogEntry('GENERATE PROMPT REQUESTED', {
+      timestamp: requestTime,
+      event: 'requested',
+      user_id: String(userId),
+    }));
+
+    const checkResult = await shouldGenerateNewContent(userId, false);
+    if (!checkResult.shouldGenerate) {
+      appendToLogFile('prompt-generation.log', formatLogEntry('GENERATE PROMPT SKIPPED', {
+        timestamp: new Date().toISOString(),
+        user_id: String(userId),
+        reason: checkResult.reason,
+      }));
+      return { success: false, message: checkResult.reason };
+    }
+
+    const userResult = await pool.query(
+      'SELECT influencer_description, base_image_description, base_image FROM users WHERE id = $1',
+      [userId]
+    );
+    if (userResult.rows.length === 0) {
+      appendToLogFile('prompt-generation.log', formatLogEntry('GENERATE PROMPT SKIPPED', {
+        timestamp: new Date().toISOString(),
+        user_id: String(userId),
+        reason: 'User not found',
+      }));
+      return { success: false, message: 'User not found' };
+    }
+    const user = userResult.rows[0];
+    if (!user.influencer_description) {
+      appendToLogFile('prompt-generation.log', formatLogEntry('GENERATE PROMPT SKIPPED', {
+        timestamp: new Date().toISOString(),
+        user_id: String(userId),
+        reason: 'Influencer description not set',
+      }));
+      return { success: false, message: 'Influencer description not set' };
+    }
+
+    const todayFormatted = new Date().toLocaleDateString('en-US', {
+      weekday: 'long',
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+    });
+    const pastPrompts = await getPastPrompts(userId);
+    const userPhotoContext = user.base_image_description?.trim() || null;
+
+    const prompt = await generateImagePrompt(
+      user.influencer_description,
+      todayFormatted,
+      pastPrompts,
+      userPhotoContext
+    );
+    return {
+      success: true,
+      prompt,
+      type: checkResult.type || 'preview',
+    };
+  } catch (error) {
+    console.error('Error in generatePromptOnly:', error);
+    appendToLogFile('prompt-generation.log', formatLogEntry('GENERATE PROMPT ERROR', {
+      timestamp: new Date().toISOString(),
+      user_id: String(userId),
+      error: error.message || String(error),
+    }));
+    return { success: false, message: error.message };
+  }
+};
+
+/**
+ * Generate image from an approved prompt and save to DB. Consumes daily slot.
+ */
+export const approveAndGenerateImage = async (userId, approvedPrompt) => {
+  const startTime = Date.now();
+  try {
+    if (!approvedPrompt || typeof approvedPrompt !== 'string' || !approvedPrompt.trim()) {
+      return { success: false, message: 'Prompt is required' };
+    }
+    const prompt = approvedPrompt.trim();
+
+    const checkResult = await shouldGenerateNewContent(userId, true);
+    if (!checkResult.shouldGenerate) {
+      return { success: false, message: checkResult.reason };
+    }
+
+    const userResult = await pool.query(
+      'SELECT base_image, influencer_description FROM users WHERE id = $1',
+      [userId]
+    );
+    if (userResult.rows.length === 0) return { success: false, message: 'User not found' };
+    const referenceImageBase64 = userResult.rows[0].base_image?.trim() || null;
+    const influencerDescription = userResult.rows[0].influencer_description?.trim() || '';
+
+    const today = new Date().toISOString().split('T')[0];
+    const contentType = checkResult.type || 'preview';
+    const status = contentType === 'preview' ? 'preview' : 'pending';
+
+    const pastCaptions = await getPastCaptions(userId);
+    const { caption, hashtags } = await generateCaptionAndHashtags(prompt, influencerDescription, pastCaptions);
+
+    const imageResult = await generateImage(prompt, referenceImageBase64, { influencerDescription });
+    const imageUrl = imageResult.imageUrl;
+    const imageBase64 = imageResult.imageBase64 || '';
+
+    const insertResult = await pool.query(
+      `INSERT INTO content_history (user_id, date, prompt, caption, hashtags, image_url, image_base64, type, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       ON CONFLICT (user_id, date)
+       DO UPDATE SET prompt = $3, caption = $4, hashtags = $5, image_url = $6, image_base64 = $7, type = $8, status = $9
+       RETURNING id`,
+      [userId, today, prompt, caption, hashtags, imageUrl, imageBase64, contentType, status]
+    );
+    const contentId = insertResult.rows[0]?.id;
+
+    if (contentType === 'preview') {
+      await pool.query(
+        'UPDATE users SET first_image_generated = TRUE, last_generated_date = $1 WHERE id = $2',
+        [today, userId]
+      );
+    } else {
+      await pool.query(
+        'UPDATE users SET last_generated_date = $1 WHERE id = $2',
+        [today, userId]
+      );
+    }
+
+    const message = contentType === 'preview' ? 'Preview image generated' : 'Content generated for posting';
+    console.log(`[CONTENT GENERATION] ✅ ${message} (approved prompt) in ${Date.now() - startTime}ms`);
+    return {
+      success: true,
+      type: contentType,
+      contentId,
+      prompt,
+      caption,
+      hashtags,
+      imageUrl,
+      message,
+    };
+  } catch (error) {
+    console.error('Error in approveAndGenerateImage:', error);
+    return { success: false, message: error.message };
+  }
+};
+
+/**
+ * Format YYYY-MM-DD as a long date string for the LLM (uses noon UTC to avoid TZ edge cases).
+ */
+const formatTargetDateForPrompt = (dateStr) => {
+  const opts = {
+    weekday: 'long',
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+  };
+  if (process.env.SCHEDULER_TIMEZONE?.trim()) {
+    opts.timeZone = process.env.SCHEDULER_TIMEZONE.trim();
+  }
+  return new Date(`${dateStr}T12:00:00`).toLocaleDateString('en-US', opts);
+};
+
+/**
+ * Midnight / catch-up scheduler: generate full content for a calendar day (image + caption + hashtags).
+ * Saves as type=post, status=pending (ready for posting at posting_hour).
+ * Does not use shouldGenerateNewContent (scheduler-owned slot).
+ */
+export const generateScheduledDayContent = async (userId, targetDate) => {
+  const startTime = Date.now();
+  try {
+    const userResult = await pool.query(
+      'SELECT influencer_description, base_image_description, base_image FROM users WHERE id = $1 AND status = $2',
+      [userId, 'active']
+    );
+    if (userResult.rows.length === 0) {
+      return { success: false, message: 'User not found or inactive' };
+    }
+    const user = userResult.rows[0];
+    if (!user.influencer_description?.trim()) {
+      return { success: false, message: 'Influencer description not set' };
+    }
+
+    const userPhotoContext = user.base_image_description?.trim() || null;
+    const referenceImageBase64 = user.base_image?.trim() || null;
+    const dateFormatted = formatTargetDateForPrompt(targetDate);
+
+    const pastPrompts = await getPastPrompts(userId);
+    const pastCaptions = await getPastCaptions(userId);
+    const { prompt, caption, hashtags } = await generatePromptCaptionAndHashtags(
+      user.influencer_description,
+      dateFormatted,
+      pastPrompts,
+      pastCaptions,
+      userPhotoContext
+    );
+
+    const imageResult = await generateImage(prompt, referenceImageBase64, {
+      influencerDescription: user.influencer_description?.trim() || '',
+    });
+
+    const insertResult = await pool.query(
+      `INSERT INTO content_history (user_id, date, prompt, caption, hashtags, image_url, image_base64, type, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       ON CONFLICT (user_id, date)
+       DO UPDATE SET prompt = $3, caption = $4, hashtags = $5, image_url = $6, image_base64 = $7, type = $8, status = $9
+       RETURNING id`,
+      [
+        userId,
+        targetDate,
+        prompt,
+        caption,
+        hashtags,
+        imageResult.imageUrl,
+        imageResult.imageBase64 || '',
+        'post',
+        'pending',
+      ]
+    );
+
+    await pool.query(
+      `UPDATE users SET
+        last_midnight_generation_date = $1,
+        last_generated_date = $1,
+        first_image_generated = TRUE
+       WHERE id = $2`,
+      [targetDate, userId]
+    );
+
+    console.log(
+      `[SCHEDULED GEN] ✅ User ${userId} content for ${targetDate} ready (pending post) in ${Date.now() - startTime}ms`
+    );
+    return {
+      success: true,
+      contentId: insertResult.rows[0]?.id,
+      date: targetDate,
+      message: `Scheduled content for ${targetDate} generated`,
+    };
+  } catch (error) {
+    console.error(`[SCHEDULED GEN] ❌ User ${userId} date ${targetDate}:`, error.message);
+    return { success: false, message: error.message };
   }
 };
 
@@ -69,9 +346,9 @@ export const generateContentForUser = async (userId) => {
     console.log(`[CONTENT GENERATION] Timestamp: ${timestamp}`);
     console.log(`${'='.repeat(60)}`);
     
-    // Check if generation is needed
+    // Check if generation is needed (consume slot when doing full generation)
     console.log(`[CONTENT GENERATION] Checking if generation is needed...`);
-    const checkResult = await shouldGenerateNewContent(userId);
+    const checkResult = await shouldGenerateNewContent(userId, true);
     console.log(`[CONTENT GENERATION] Check result:`, checkResult);
     
     if (!checkResult.shouldGenerate) {
@@ -79,10 +356,10 @@ export const generateContentForUser = async (userId) => {
       return { success: false, message: checkResult.reason };
     }
 
-    // Get user info - Only fetch influencer description
+    // Get user info: description + optional base photo for context/reference
     console.log(`[CONTENT GENERATION] Fetching user information...`);
     const userResult = await pool.query(
-      'SELECT influencer_description FROM users WHERE id = $1',
+      'SELECT influencer_description, base_image_description, base_image FROM users WHERE id = $1',
       [userId]
     );
 
@@ -95,6 +372,19 @@ export const generateContentForUser = async (userId) => {
     if (!user.influencer_description) {
       console.log(`[CONTENT GENERATION] ❌ Influencer description not set`);
       return { success: false, message: 'Influencer description not set' };
+    }
+
+    const userPhotoContext = user.base_image_description && user.base_image_description.trim()
+      ? user.base_image_description.trim()
+      : null;
+    const referenceImageBase64 = user.base_image && user.base_image.trim()
+      ? user.base_image.trim()
+      : null;
+    if (userPhotoContext) {
+      console.log(`[CONTENT GENERATION] User photo context: yes (${userPhotoContext.length} chars)`);
+    }
+    if (referenceImageBase64) {
+      console.log(`[CONTENT GENERATION] User reference image: yes (will use for image generation)`);
     }
 
     console.log(`[CONTENT GENERATION] ✅ User found`);
@@ -116,15 +406,20 @@ export const generateContentForUser = async (userId) => {
     const pastPrompts = await getPastPrompts(userId);
     console.log(`[CONTENT GENERATION] Found ${pastPrompts.length} past prompts`);
 
-    // Generate prompt using LLM with only influencer description (no base image)
-    const prompt = await generateImagePrompt(
+    // One chat: prompt + caption + hashtags (uses full critical requirements + IMAGE PROMPT / CAPTION / HASHTAGS format)
+    const pastCaptions = await getPastCaptions(userId);
+    const { prompt, caption, hashtags } = await generatePromptCaptionAndHashtags(
       user.influencer_description,
       todayFormatted,
-      pastPrompts
+      pastPrompts,
+      pastCaptions,
+      userPhotoContext
     );
 
-    // Generate image - returns { imageBase64, imageUrl } (data URL)
-    const imageResult = await generateImage(prompt);
+    // Generate image: prompt + optional user reference photo (for edits API)
+    const imageResult = await generateImage(prompt, referenceImageBase64, {
+      influencerDescription: user.influencer_description?.trim() || '',
+    });
     const imageBase64 = imageResult.imageBase64;
     const imageUrl = imageResult.imageUrl; // Data URL for display
 
@@ -135,14 +430,16 @@ export const generateContentForUser = async (userId) => {
     console.log(`[CONTENT GENERATION] Saving content to database...`);
     console.log(`[CONTENT GENERATION] Type: ${contentType}, Status: ${status}`);
     
-    await pool.query(
-      `INSERT INTO content_history (user_id, date, prompt, image_url, image_base64, type, status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
+    const insertResult = await pool.query(
+      `INSERT INTO content_history (user_id, date, prompt, caption, hashtags, image_url, image_base64, type, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
        ON CONFLICT (user_id, date) 
-       DO UPDATE SET prompt = $3, image_url = $4, image_base64 = $5, type = $6, status = $7`,
-      [userId, today, prompt, imageUrl, imageBase64, contentType, status]
+       DO UPDATE SET prompt = $3, caption = $4, hashtags = $5, image_url = $6, image_base64 = $7, type = $8, status = $9
+       RETURNING id`,
+      [userId, today, prompt, caption, hashtags, imageUrl, imageBase64, contentType, status]
     );
-    console.log(`[CONTENT GENERATION] ✅ Content saved to database`);
+    const contentId = insertResult.rows[0]?.id;
+    console.log(`[CONTENT GENERATION] ✅ Content saved to database` + (contentId ? ` (id ${contentId})` : ''));
 
     // Update user record
     if (checkResult.type === 'preview') {
@@ -169,7 +466,10 @@ export const generateContentForUser = async (userId) => {
     return {
       success: true,
       type: contentType,
+      contentId,
       prompt,
+      caption,
+      hashtags,
       imageUrl,
       message,
     };
@@ -188,7 +488,7 @@ export const generateContentForUser = async (userId) => {
 export const getLatestContent = async (userId) => {
   try {
     const result = await pool.query(
-      `SELECT id, date, prompt, image_url, image_base64, type, status, posted_at, created_at
+      `SELECT id, date, prompt, caption, hashtags, image_url, image_base64, type, status, posted_at, created_at
        FROM content_history
        WHERE user_id = $1
        ORDER BY date DESC
@@ -213,7 +513,7 @@ export const getLatestContent = async (userId) => {
 export const getContentHistory = async (userId) => {
   try {
     const result = await pool.query(
-      `SELECT id, date, prompt, image_url, type, status, posted_at, created_at
+      `SELECT id, date, prompt, caption, hashtags, image_url, type, status, posted_at, created_at
        FROM content_history
        WHERE user_id = $1
        ORDER BY date DESC`,
@@ -223,6 +523,25 @@ export const getContentHistory = async (userId) => {
     return result.rows;
   } catch (error) {
     console.error('Error fetching content history:', error);
+    throw error;
+  }
+};
+
+/**
+ * Update caption and hashtags for a content item (user can edit in UI).
+ */
+export const updateContentCaption = async (userId, contentId, caption, hashtags) => {
+  try {
+    const result = await pool.query(
+      'UPDATE content_history SET caption = $1, hashtags = $2 WHERE id = $3 AND user_id = $4 RETURNING id',
+      [caption ?? '', hashtags ?? '', contentId, userId]
+    );
+    if (result.rows.length === 0) {
+      return { success: false, message: 'Content not found or not yours' };
+    }
+    return { success: true };
+  } catch (error) {
+    console.error('Error updating caption:', error);
     throw error;
   }
 };

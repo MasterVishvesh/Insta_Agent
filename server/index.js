@@ -5,6 +5,7 @@ import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import authRoutes from './routes/auth.js';
 import contentRoutes from './routes/content.js';
+import instagramRoutes from './routes/instagram.js';
 import { pool, initializeDatabase } from './config/database.js';
 import { startScheduler } from './services/schedulerService.js';
 
@@ -25,6 +26,7 @@ app.use(express.urlencoded({ extended: true, limit: '100mb' }));
 // Routes
 app.use('/api/auth', authRoutes);
 app.use('/api/content', contentRoutes);
+app.use('/api/instagram', instagramRoutes);
 
 // Health check
 app.get('/api/health', (req, res) => {

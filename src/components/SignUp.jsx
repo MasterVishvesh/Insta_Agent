@@ -1,9 +1,11 @@
 import React, { useState } from 'react'
-import { FaInstagram, FaEnvelope, FaLock, FaEye, FaEyeSlash, FaUser, FaUserCircle } from 'react-icons/fa'
+import { FaInstagram, FaEnvelope, FaLock, FaEye, FaEyeSlash, FaUser, FaUserCircle, FaSun, FaMoon } from 'react-icons/fa'
 import { useAuth } from '../context/AuthContext'
+import { useTheme } from '../context/ThemeContext'
 
 function SignUp({ onSwitchToLogin }) {
   const { signup } = useAuth()
+  const { isDark, toggleTheme } = useTheme()
   const [formData, setFormData] = useState({
     fullName: '',
     username: '',
@@ -74,7 +76,15 @@ function SignUp({ onSwitchToLogin }) {
   }
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-purple-500 via-pink-500 to-orange-500 dark:from-gray-900 dark:via-gray-800 dark:to-gray-900 p-4 py-6">
+    <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-purple-500 via-pink-500 to-orange-500 dark:from-gray-900 dark:via-gray-800 dark:to-gray-900 p-4 py-6 relative">
+      <button
+        type="button"
+        onClick={toggleTheme}
+        className="absolute top-4 right-4 p-2 rounded-lg bg-white/20 dark:bg-gray-700/50 text-white hover:bg-white/30 dark:hover:bg-gray-600 transition-colors"
+        title={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
+      >
+        {isDark ? <FaSun className="text-lg" /> : <FaMoon className="text-lg" />}
+      </button>
       <div className="w-full max-w-md">
         {/* Logo/Title Section */}
         <div className="text-center mb-4">

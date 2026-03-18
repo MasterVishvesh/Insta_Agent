@@ -1,158 +1,201 @@
 import { pool } from '../config/database.js';
-import { generateContentForUser } from './contentService.js';
+import { generateScheduledDayContent } from './contentService.js';
+import { publishScheduledContent } from './instagramService.js';
+
+const testIntervalMinutes = parseInt(process.env.SCHEDULER_TEST_INTERVAL_MINUTES || '0', 10);
+const isSchedulerTestMode = testIntervalMinutes > 0 && testIntervalMinutes <= 1440;
+const TICK_MS = isSchedulerTestMode ? testIntervalMinutes * 60 * 1000 : 60 * 1000;
+
+function getSchedulerNow() {
+  const tz = process.env.SCHEDULER_TIMEZONE?.trim();
+  if (tz) {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date());
+    const y = parts.find((p) => p.type === 'year')?.value;
+    const m = parts.find((p) => p.type === 'month')?.value;
+    const d = parts.find((p) => p.type === 'day')?.value;
+    const h = parseInt(parts.find((p) => p.type === 'hour')?.value || '0', 10);
+    const min = parseInt(parts.find((p) => p.type === 'minute')?.value || '0', 10);
+    return { dateStr: `${y}-${m}-${d}`, hour: h, minute: min, tz };
+  }
+  const now = new Date();
+  const dateStr = now.toISOString().split('T')[0];
+  return { dateStr, hour: now.getHours(), minute: now.getMinutes(), tz: 'server-local' };
+}
+
+const inProgressGen = new Set();
+const inProgressPost = new Set();
 
 /**
- * Daily trigger - checks all active users and generates content if needed
- * This runs automatically - system decides when to act
+ * TEMPORARY TEST MODE: every N minutes — regenerate today's content + run post step.
+ * Remove SCHEDULER_TEST_INTERVAL_MINUTES from .env to revert to production behavior.
  */
-export const runDailyContentGeneration = async () => {
-  const startTime = Date.now();
-  const timestamp = new Date().toISOString();
-  
-  try {
-    console.log(`\n${'#'.repeat(60)}`);
-    console.log(`[SCHEDULER] Daily content generation check started`);
-    console.log(`[SCHEDULER] Timestamp: ${timestamp}`);
-    console.log(`${'#'.repeat(60)}`);
+export const runSchedulerTestCycle = async () => {
+  const { dateStr: today } = getSchedulerNow();
+  const useRealInstagram = process.env.SCHEDULER_TEST_REAL_INSTAGRAM === 'true';
 
-    // Get all active users
-    console.log(`[SCHEDULER] Fetching active users with descriptions...`);
-    const usersResult = await pool.query(
-      "SELECT id, username, influencer_description, last_generated_date, first_image_generated FROM users WHERE status = 'active' AND influencer_description IS NOT NULL"
-    );
+  console.log(`\n${'='.repeat(60)}`);
+  console.log(`[SCHEDULER TEST] Tick — generate + post for ${today} (dryRun=${!useRealInstagram})`);
+  console.log(`${'='.repeat(60)}`);
 
-    const users = usersResult.rows;
-    console.log(`[SCHEDULER] Found ${users.length} active users with descriptions`);
+  const usersResult = await pool.query(
+    `SELECT id, username
+     FROM users
+     WHERE status = 'active' AND influencer_description IS NOT NULL
+       AND (auto_schedule_enabled IS NULL OR auto_schedule_enabled = TRUE)`
+  );
 
-    if (users.length === 0) {
-      console.log(`[SCHEDULER] No users to process`);
-      console.log(`${'#'.repeat(60)}\n`);
-      return {
-        success: true,
-        processed: 0,
-        results: [],
-      };
-    }
-
-    const today = new Date().toISOString().split('T')[0];
-    console.log(`[SCHEDULER] Today's date: ${today}`);
-    console.log(`[SCHEDULER] Processing ${users.length} users...\n`);
-
-    const results = [];
-    let successCount = 0;
-    let skipCount = 0;
-    let errorCount = 0;
-
-    for (const user of users) {
-      try {
-        const lastDate = user.last_generated_date
-          ? new Date(user.last_generated_date).toISOString().split('T')[0]
-          : null;
-
-        console.log(`[SCHEDULER] User ${user.id} (${user.username}):`);
-        console.log(`[SCHEDULER]   - First image generated: ${user.first_image_generated}`);
-        console.log(`[SCHEDULER]   - Last generated date: ${lastDate || 'Never'}`);
-
-        // Check if new day or first generation
-        const shouldGenerate =
-          !user.first_image_generated || !lastDate || today > lastDate;
-
-        if (shouldGenerate) {
-          console.log(`[SCHEDULER]   - ✅ Needs generation (${!user.first_image_generated ? 'first time' : 'new day'})`);
-          const result = await generateContentForUser(user.id);
-          results.push({
-            userId: user.id,
-            username: user.username,
-            success: result.success,
-            type: result.type,
-            message: result.message,
-          });
-          
-          if (result.success) {
-            successCount++;
-          } else {
-            errorCount++;
-          }
-        } else {
-          console.log(`[SCHEDULER]   - ⏭️  Skipping (content already generated for today)`);
-          skipCount++;
-        }
-      } catch (error) {
-        console.error(`[SCHEDULER] ❌ Error processing user ${user.id}:`, error.message);
-        errorCount++;
-        results.push({
-          userId: user.id,
-          username: user.username,
-          success: false,
-          message: error.message,
-        });
+  for (const user of usersResult.rows) {
+    if (inProgressGen.has(user.id)) continue;
+    inProgressGen.add(user.id);
+    try {
+      const genResult = await generateScheduledDayContent(user.id, today);
+      if (!genResult.success) {
+        console.warn(`[SCHEDULER TEST] User ${user.id} gen failed: ${genResult.message}`);
+        continue;
       }
+      const contentRes = await pool.query(
+        `SELECT id, caption, hashtags, image_url, status
+         FROM content_history WHERE user_id = $1 AND date = $2::date LIMIT 1`,
+        [user.id, today]
+      );
+      const row = contentRes.rows[0];
+      if (!row?.image_url) {
+        console.warn(`[SCHEDULER TEST] User ${user.id}: no image after gen`);
+        continue;
+      }
+      const dryRun = !useRealInstagram;
+      const postResult = await publishScheduledContent(user.id, row, { dryRun });
+      if (!postResult.success && !dryRun) {
+        console.log(`[SCHEDULER TEST] User ${user.id} post: ${postResult.message}`);
+      }
+    } finally {
+      inProgressGen.delete(user.id);
     }
-
-    const duration = Date.now() - startTime;
-    console.log(`\n${'#'.repeat(60)}`);
-    console.log(`[SCHEDULER] Daily content generation completed`);
-    console.log(`[SCHEDULER] Total time: ${duration}ms`);
-    console.log(`[SCHEDULER] Summary:`);
-    console.log(`[SCHEDULER]   - Total users: ${users.length}`);
-    console.log(`[SCHEDULER]   - ✅ Success: ${successCount}`);
-    console.log(`[SCHEDULER]   - ⏭️  Skipped: ${skipCount}`);
-    console.log(`[SCHEDULER]   - ❌ Errors: ${errorCount}`);
-    console.log(`${'#'.repeat(60)}\n`);
-
-    return {
-      success: true,
-      processed: users.length,
-      successCount,
-      skipCount,
-      errorCount,
-      results,
-    };
-  } catch (error) {
-    const duration = Date.now() - startTime;
-    console.error(`[SCHEDULER] ❌ Fatal error after ${duration}ms:`, error.message);
-    console.error(`[SCHEDULER] Error stack:`, error.stack);
-    console.log(`${'#'.repeat(60)}\n`);
-    throw error;
   }
 };
 
-/**
- * Start scheduler (runs every day at a specific time)
- * For now, we'll use a simple interval-based approach
- * In production, use a proper cron library like node-cron
- */
-export const startScheduler = () => {
-  const now = new Date();
-  console.log(`\n${'*'.repeat(60)}`);
-  console.log(`[SCHEDULER] Initializing content generation scheduler`);
-  console.log(`[SCHEDULER] Start time: ${now.toISOString()}`);
-  console.log(`[SCHEDULER] Schedule: Every 24 hours`);
-  console.log(`[SCHEDULER] Running initial check now...`);
-  console.log(`${'*'.repeat(60)}`);
+export const runMidnightScheduledGeneration = async () => {
+  const { dateStr: today, hour, minute } = getSchedulerNow();
+  const isMidnightWindow = hour === 0 && minute < 30;
+  const postingHourDefault = Math.min(23, Math.max(0, parseInt(process.env.SCHEDULER_POSTING_HOUR || '10', 10)));
 
-  // Run immediately on start
-  runDailyContentGeneration().catch((error) => {
-    console.error(`[SCHEDULER] Initial run error:`, error);
-  });
+  const usersResult = await pool.query(
+    `SELECT id, username, posting_hour, last_midnight_generation_date, auto_schedule_enabled
+     FROM users
+     WHERE status = 'active' AND influencer_description IS NOT NULL
+       AND (auto_schedule_enabled IS NULL OR auto_schedule_enabled = TRUE)`
+  );
 
-  // Then run every 24 hours
-  const interval = 24 * 60 * 60 * 1000; // 24 hours in milliseconds
-  const nextRun = new Date(now.getTime() + interval);
-  
-  console.log(`[SCHEDULER] Next scheduled run: ${nextRun.toISOString()}`);
-  console.log(`[SCHEDULER] Interval: ${interval / 1000 / 60 / 60} hours`);
-  console.log(`${'*'.repeat(60)}\n`);
+  for (const user of usersResult.rows) {
+    if (inProgressGen.has(user.id)) continue;
+    const ph = user.posting_hour != null ? user.posting_hour : postingHourDefault;
+    const lastGen = user.last_midnight_generation_date
+      ? String(user.last_midnight_generation_date).slice(0, 10)
+      : null;
 
-  setInterval(() => {
-    const runTime = new Date();
-    console.log(`[SCHEDULER] Scheduled run triggered at ${runTime.toISOString()}`);
-    runDailyContentGeneration().catch((error) => {
-      console.error(`[SCHEDULER] Scheduled run error:`, error);
-    });
-  }, interval);
+    const needsGen = lastGen !== today;
+    const runMidnight = isMidnightWindow && needsGen;
+    const runCatchUp = !isMidnightWindow && needsGen && hour < ph && minute < 59;
 
-  console.log('✅ Content generation scheduler started successfully');
+    if (!runMidnight && !runCatchUp) continue;
+
+    inProgressGen.add(user.id);
+    try {
+      console.log(
+        `[SCHEDULER] ${runMidnight ? 'Midnight' : 'Catch-up'} generation for user ${user.id} (${user.username}) → ${today}`
+      );
+      const result = await generateScheduledDayContent(user.id, today);
+      if (!result.success) {
+        console.warn(`[SCHEDULER] User ${user.id}: ${result.message}`);
+      }
+    } finally {
+      inProgressGen.delete(user.id);
+    }
+  }
 };
 
+export const runScheduledPostingJob = async () => {
+  const { dateStr: today, hour, minute } = getSchedulerNow();
+  const postingHourDefault = Math.min(23, Math.max(0, parseInt(process.env.SCHEDULER_POSTING_HOUR || '10', 10)));
 
+  const usersResult = await pool.query(
+    `SELECT id, username, posting_hour
+     FROM users
+     WHERE status = 'active' AND influencer_description IS NOT NULL
+       AND (auto_schedule_enabled IS NULL OR auto_schedule_enabled = TRUE)`
+  );
+
+  for (const user of usersResult.rows) {
+    const ph = user.posting_hour != null ? user.posting_hour : postingHourDefault;
+    if (hour !== ph || minute > 14) continue;
+    if (inProgressPost.has(user.id)) continue;
+
+    const contentRes = await pool.query(
+      `SELECT id, caption, hashtags, image_url, status
+       FROM content_history
+       WHERE user_id = $1 AND date = $2::date
+       LIMIT 1`,
+      [user.id, today]
+    );
+    if (contentRes.rows.length === 0) {
+      console.log(`[SCHEDULER POST] User ${user.id}: no content row for ${today}`);
+      continue;
+    }
+    const row = contentRes.rows[0];
+    if (row.status === 'posted' || !row.image_url) continue;
+
+    inProgressPost.add(user.id);
+    try {
+      console.log(`[SCHEDULER POST] User ${user.id} posting scheduled content id=${row.id}`);
+      const result = await publishScheduledContent(user.id, row);
+      if (!result.success) {
+        console.log(`[SCHEDULER POST] User ${user.id}: ${result.message || 'skip'}`);
+      }
+    } catch (e) {
+      console.error(`[SCHEDULER POST] User ${user.id}:`, e.message);
+    } finally {
+      inProgressPost.delete(user.id);
+    }
+  }
+};
+
+export const schedulerTick = async () => {
+  if (process.env.SCHEDULER_ENABLED === 'false') return;
+  try {
+    if (isSchedulerTestMode) {
+      await runSchedulerTestCycle();
+    } else {
+      await runMidnightScheduledGeneration();
+      await runScheduledPostingJob();
+    }
+  } catch (e) {
+    console.error('[SCHEDULER] Tick error:', e.message);
+  }
+};
+
+export const startScheduler = () => {
+  const { dateStr, hour, minute, tz } = getSchedulerNow();
+  console.log(`\n${'*'.repeat(60)}`);
+  console.log(`[SCHEDULER] Time: ${dateStr} ${hour}:${String(minute).padStart(2, '0')} (${tz})`);
+  if (isSchedulerTestMode) {
+    console.log(`[SCHEDULER] ⚠️  TEST MODE: tick every ${testIntervalMinutes} min (gen + post)`);
+    console.log(`[SCHEDULER] Remove SCHEDULER_TEST_INTERVAL_MINUTES to restore production. See SCHEDULER_TEST.md`);
+    console.log(`[SCHEDULER] Dry-run (no Instagram): default. Set SCHEDULER_TEST_REAL_INSTAGRAM=true for live posts.`);
+  } else {
+    console.log(`[SCHEDULER] Posting hour: ${process.env.SCHEDULER_POSTING_HOUR || '10'}`);
+    console.log(`[SCHEDULER] Midnight → generate; posting hour → publish`);
+  }
+  console.log(`${'*'.repeat(60)}\n`);
+
+  schedulerTick().catch((e) => console.error('[SCHEDULER] Initial tick:', e));
+  setInterval(() => schedulerTick().catch((e) => console.error('[SCHEDULER]', e)), TICK_MS);
+  console.log(`✅ Scheduler running (${isSchedulerTestMode ? `${testIntervalMinutes}-minute` : '1-minute'} tick)`);
+};

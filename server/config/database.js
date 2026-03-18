@@ -63,6 +63,8 @@ export const initializeDatabase = async () => {
         user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         date DATE NOT NULL,
         prompt TEXT,
+        caption TEXT,
+        hashtags TEXT,
         image_url TEXT,
         image_base64 TEXT,
         type VARCHAR(50) DEFAULT 'preview',
@@ -73,6 +75,49 @@ export const initializeDatabase = async () => {
       );
     `);
     console.log('✅ Content history table created/verified');
+
+    // Add caption & hashtags columns if missing (existing DBs; works on PostgreSQL 11+)
+    try {
+      await pool.query(`
+        DO $$
+        BEGIN
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'content_history' AND column_name = 'caption') THEN
+            ALTER TABLE content_history ADD COLUMN caption TEXT;
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'content_history' AND column_name = 'hashtags') THEN
+            ALTER TABLE content_history ADD COLUMN hashtags TEXT;
+          END IF;
+        END $$;
+      `);
+    } catch (e) {
+      // Ignore migration errors (e.g. permissions or already applied)
+    }
+
+    // Scheduler / posting columns on users
+    try {
+      await pool.query(`
+        DO $$
+        BEGIN
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'posting_hour') THEN
+            ALTER TABLE users ADD COLUMN posting_hour INTEGER DEFAULT 10;
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'last_midnight_generation_date') THEN
+            ALTER TABLE users ADD COLUMN last_midnight_generation_date DATE;
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'auto_schedule_enabled') THEN
+            ALTER TABLE users ADD COLUMN auto_schedule_enabled BOOLEAN DEFAULT TRUE;
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'instagram_access_token') THEN
+            ALTER TABLE users ADD COLUMN instagram_access_token TEXT;
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'instagram_user_id') THEN
+            ALTER TABLE users ADD COLUMN instagram_user_id VARCHAR(100);
+          END IF;
+        END $$;
+      `);
+    } catch (e) {
+      /* ignore */
+    }
 
     // Create indexes for better performance
     await pool.query(`

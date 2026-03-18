@@ -81,9 +81,35 @@ export const api = {
     });
   },
 
+  async uploadReferencePhoto(imageBase64) {
+    return this.request('/content/upload-reference-photo', {
+      method: 'POST',
+      body: JSON.stringify({ imageBase64 }),
+    });
+  },
+
+  async removeReferencePhoto() {
+    return this.request('/content/reference-photo', {
+      method: 'DELETE',
+    });
+  },
+
   async generateContent() {
     return this.request('/content/generate', {
       method: 'POST',
+    });
+  },
+
+  async generatePrompt() {
+    return this.request('/content/generate-prompt', {
+      method: 'POST',
+    });
+  },
+
+  async approveAndGenerateImage(prompt) {
+    return this.request('/content/approve-and-generate-image', {
+      method: 'POST',
+      body: JSON.stringify({ prompt }),
     });
   },
 
@@ -97,6 +123,21 @@ export const api = {
     return this.request('/content/history', {
       method: 'GET',
     });
+  },
+
+  async updateCaption(contentId, caption, hashtags) {
+    return this.request(`/content/${contentId}/caption`, {
+      method: 'PUT',
+      body: JSON.stringify({ caption: caption ?? '', hashtags: hashtags ?? '' }),
+    });
+  },
+
+  async getInstagramStatus() {
+    return this.request('/instagram/status', { method: 'GET' });
+  },
+
+  async getInstagramConnectUrl() {
+    return this.request('/instagram/connect', { method: 'GET' });
   },
 
 };

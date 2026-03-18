@@ -13,8 +13,8 @@ if ($processes) {
 Start-Sleep -Seconds 2
 
 Write-Host "Starting server..." -ForegroundColor Yellow
-cd "c:\Users\pukit\Desktop\Instagram agent"
-Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd 'c:\Users\pukit\Desktop\Instagram agent'; npm run server"
+$repoRoot = Split-Path -Parent $PSCommandPath
+Start-Process powershell -ArgumentList "-NoExit", "-Command", "Set-Location '$repoRoot'; npm run server"
 
 Write-Host "Server restart initiated. Check the new PowerShell window." -ForegroundColor Green
 

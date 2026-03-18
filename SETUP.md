@@ -9,6 +9,19 @@ npm install
 
 ### 2. Set Up PostgreSQL Database
 
+#### Option A (Recommended): Docker (no local Postgres install)
+
+If you have Docker Desktop installed, from the project root run:
+
+```bash
+docker compose up -d
+```
+
+This starts Postgres on `localhost:5432` with:
+- user: `postgres`
+- password: `postgres`
+- database: `instagram_agent`
+
 **Option A: Using psql command line**
 ```bash
 psql -U postgres
@@ -27,22 +40,28 @@ CREATE DATABASE instagram_agent;
 
 ### 3. Configure Backend Environment
 
-Create `server/.env` file:
+Create a `.env` file in the project root (same folder as `package.json`).
+You can copy from `.env.example`:
+
+```bash
+copy .env.example .env
+```
+
+Minimum required values:
 ```env
-DATABASE_URL=postgresql://postgres:Admin@localhost:5432/instagram_agent
+DATABASE_URL=postgresql://postgres:postgres@localhost:5432/instagram_agent
 PORT=5000
+JWT_SECRET=dev-secret-change-me
 ```
 
 **Important:** 
 - Update the `DATABASE_URL` with your actual PostgreSQL credentials if different
 - Format: `postgresql://username:password@host:port/database_name`
+- If you don't have an OpenAI key yet, keep `MOCK_OPENAI=true` in `.env` so you can test the app end-to-end.
 
 ### 4. Configure Frontend Environment (Optional)
 
-Create `.env` in the root directory:
-```env
-VITE_API_URL=http://localhost:5000/api
-```
+The frontend reads `VITE_API_URL` from the same root `.env` file. If you copied `.env.example`, it's already set.
 
 ### 5. Start the Backend Server
 
@@ -63,6 +82,12 @@ Server is running on port 5000
 npm run dev
 ```
 
+### 6b. Start Backend + Frontend together (optional)
+
+```bash
+npm run dev:all
+```
+
 ### 7. Test the Application
 
 1. Open `http://localhost:5173` in your browser
@@ -75,12 +100,12 @@ npm run dev
 
 ### "Cannot connect to database"
 - Make sure PostgreSQL is running
-- Check your database credentials in `server/.env`
+- Check your database credentials in `.env`
 - Verify the database exists
 
 ### "Port 5000 already in use"
-- Change the `PORT` in `server/.env` to a different port (e.g., 5001)
-- Update `VITE_API_URL` in `.env` to match
+- Change the `PORT` in `.env` to a different port (e.g., 5001)
+- Update `VITE_API_URL` in `.env` to match the new port
 
 ### "Module not found" errors
 - Run `npm install` again
