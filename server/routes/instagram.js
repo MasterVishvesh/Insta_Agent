@@ -1,6 +1,7 @@
 import express from 'express';
-import jwt from 'jsonwebtoken';
 import { pool } from '../config/database.js';
+import { verifyToken } from '../middleware/auth.js';
+import { encryptToken } from '../utils/encryption.js';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 
@@ -11,19 +12,6 @@ const router = express.Router();
 
 const META_APP_ID = process.env.META_APP_ID?.trim();
 const META_APP_SECRET = process.env.META_APP_SECRET?.trim();
-const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key-change-in-production';
-
-const verifyToken = (req, res, next) => {
-  try {
-    const token = req.headers.authorization?.split(' ')[1];
-    if (!token) return res.status(401).json({ error: 'No token provided' });
-    const decoded = jwt.verify(token, JWT_SECRET);
-    req.userId = decoded.userId;
-    next();
-  } catch (err) {
-    res.status(401).json({ error: 'Invalid token' });
-  }
-};
 
 /**
  * Start Instagram connect. Returns redirect URL for frontend to open (so SPA can send JWT and then redirect).
@@ -127,9 +115,10 @@ router.get('/callback', async (req, res) => {
       );
     }
 
+    const tokenToStore = encryptToken(pageAccessToken);
     await pool.query(
-      'UPDATE users SET instagram_access_token = $1, instagram_user_id = $2 WHERE id = $3',
-      [pageAccessToken, igUserId, userId]
+      'UPDATE users SET instagram_access_token = $1, instagram_user_id = $2, instagram_token_expired = FALSE WHERE id = $3',
+      [tokenToStore, igUserId, userId]
     );
 
     res.redirect(`${frontendUrl}/dashboard?instagram=connected`);
@@ -145,11 +134,13 @@ router.get('/callback', async (req, res) => {
 router.get('/status', verifyToken, async (req, res) => {
   try {
     const r = await pool.query(
-      'SELECT instagram_user_id FROM users WHERE id = $1',
+      'SELECT instagram_user_id, instagram_token_expired FROM users WHERE id = $1',
       [req.userId]
     );
-    const connected = !!(r.rows[0]?.instagram_user_id);
-    res.json({ connected });
+    const row = r.rows[0];
+    const connected = !!(row?.instagram_user_id);
+    const tokenExpired = !!row?.instagram_token_expired;
+    res.json({ connected, tokenExpired });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }

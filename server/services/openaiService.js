@@ -43,22 +43,96 @@ const getOpenAIClient = () => {
   return openai;
 };
 
+const OPENAI_HEALTH_TIMEOUT_MS = 5000;
+
+/**
+ * Check OpenAI API availability (for /api/health). Returns { ok: true } or { ok: false, error: string }.
+ * Does not throw.
+ */
+export const checkOpenAIHealth = async () => {
+  if (isMockOpenAIEnabled()) return { ok: true };
+  try {
+    const client = getOpenAIClient();
+    await Promise.race([
+      client.models.list(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), OPENAI_HEALTH_TIMEOUT_MS)),
+    ]);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
+  }
+};
+
+/**
+ * Single source of truth for image-prompt system prompt (Tasks 5 + 2: shared + shortened/deduped).
+ * @param {{ includeCaptionInstructions: boolean, userPhotoContext?: string|null, pastPrompts: string[], pastCaptions?: string[], influencerDescription: string }} options
+ * @returns {string} systemPrompt
+ */
+function buildImagePromptSections(options) {
+  const {
+    includeCaptionInstructions = false,
+    userPhotoContext = null,
+    pastPrompts = [],
+    pastCaptions = [],
+    influencerDescription = '',
+  } = options;
+
+  const refBlock = userPhotoContext?.trim()
+    ? `\nCURRENT USER REFERENCE IMAGE (use only this for identity):\n${userPhotoContext.trim()}\n`
+    : '';
+  const pastPromptsBlock =
+    pastPrompts.length > 0
+      ? `\nPAST PROMPTS (avoid repeating these ideas; do not copy wording):\n${pastPrompts.slice(-20).map((p, i) => `${i + 1}. ${(p || '').trim().slice(0, 200)}`).join('\n')}\n`
+      : '';
+  const pastCaptionsBlock =
+    includeCaptionInstructions && pastCaptions.length > 0
+      ? `\nPAST CAPTIONS (write something clearly different):\n${pastCaptions.slice(-15).map((c, i) => `${i + 1}. ${(c || '').trim().slice(0, 200)}`).join('\n')}\n`
+      : '';
+
+  let prompt = `You are an expert prompt engineer for image generation (Midjourney, DALL·E, Stable Diffusion). Transform the idea below into one detailed, social-media-ready image prompt.
+
+1. FRESH & ANTI-REPETITION: Generate from the CURRENT input and date only. Use PAST PROMPTS below only to avoid repeating the same scene/idea—do not copy their wording. If a reference image is described, use it only for identity.
+
+2. VARIATION & STYLE: Each output must differ. Vary environment (indoor/outdoor/urban/natural), lighting, and camera angles. Natural, candid, realistic. Avoid overly artistic/surreal/fantasy unless requested.
+
+3. REFERENCE IMAGE (if provided): Preserve identity exactly (face, structure, skin tone). Do not distort. Keep natural imperfections. Only change environment, outfit, lighting. Use "same person as reference", "consistent face".
+
+4. SECONDARY SUBJECTS: Other people only if they fit the scene. If included: realistic, in background or out of focus, candid (walking, talking). No crowds. Street-photography feel.
+
+5. PHOTOREALISM: Real photograph look—natural skin texture, lighting falloff, slight grain. Avoid smooth skin, HDR, neon. Prefer DSLR/smartphone look.
+
+6. PROMPT ENHANCEMENT: Rich but realistic details (subject, background, lighting). Optional camera: 35mm/50mm/85mm, shallow DoF. Avoid "ultra-detailed", "8K", "hyper-realistic".
+${refBlock}`;
+
+  if (includeCaptionInstructions) {
+    prompt += `
+
+7. CAPTION & HASHTAGS: Caption 1–5 lines, 2–4 emojis max. 5–13 hashtags (max 15). Niche, clean. No spam.
+
+OUTPUT FORMAT (exactly):
+IMAGE PROMPT:
+<single prompt>
+
+CAPTION:
+<1–5 lines>
+
+HASHTAGS:
+#tag1 #tag2 ...
+${pastPromptsBlock}${pastCaptionsBlock}`;
+  } else {
+    prompt += `
+
+OUTPUT: One MAIN PROMPT only. No labels or explanation.
+${pastPromptsBlock}`;
+  }
+
+  prompt += `\nINPUT IDEA:\n"${(influencerDescription || '').trim()}"`;
+  return prompt;
+}
+
 /**
  * Generate a detailed image-generation prompt from the influencer description.
- *
- * LLM's role (only job):
- * 1. Understand the influencer description deeply (niche, style, audience, tone).
- * 2. Produce a single, detailed prompt for the image model (GPT-Image-1.5) so it can
- *    generate an image with no other context.
- * 3. Make the prompt specific to the given date: when relevant to the niche, incorporate
- *    current date, season, and current affairs/trending topics so the image feels timely.
- * 4. Never repeat previous prompts: use past prompts as context and create something
- *    clearly different in theme, angle, or visual idea.
- *
- * @param {string} influencerDescription - User's niche/description
- * @param {string} todayDate - Human-readable date (e.g. "Thursday, March 6, 2025")
- * @param {string[]} pastPrompts - Previous prompts (most recent last) to avoid repetition
- * @param {string} [userPhotoContext] - Optional: visual description of user's uploaded reference photo (style/person) so the prompt can reference it
+ * Uses shared buildImagePromptSections (single source of truth).
  */
 export const generateImagePrompt = async (
   influencerDescription,
@@ -84,124 +158,29 @@ export const generateImagePrompt = async (
     }
 
     console.log(`\n[PROMPT GENERATION] Starting prompt generation...`);
-    console.log(`[PROMPT GENERATION] Date: ${todayDate}`);
-    console.log(`[PROMPT GENERATION] Description length: ${influencerDescription.length} characters`);
-    console.log(`[PROMPT GENERATION] Past prompts: ${pastPrompts.length}`);
-    if (userPhotoContext) {
-      console.log(`[PROMPT GENERATION] User photo context: provided (${userPhotoContext.length} chars)`);
-    }
-
-    if (pastPrompts.length > 0) {
-      console.log(`[PROMPT GENERATION] Recent prompts (avoid repeating):`);
-      pastPrompts.slice(-5).forEach((p, i) => {
-        console.log(`[PROMPT GENERATION]   ${i + 1}. ${(p || '').substring(0, 80)}...`);
-      });
-    }
-
-    const systemPrompt = `You are a world-class AI prompt engineer and visual artist specializing in creating high-quality prompts for image generation models like Midjourney, DALL·E, and Stable Diffusion.
-
-Your task is to transform a simple idea into a highly detailed, visually stunning, and social-media-ready image prompt.
-
-CRITICAL REQUIREMENTS:
-
-1. STATELESS GENERATION (VERY IMPORTANT):
-- Treat every request as completely NEW and independent.
-- Do NOT use any memory, past prompts, previous images, or prior context.
-- If a new reference image is provided, ignore ALL previous images and prompts.
-- Generate the prompt ONLY based on the current input and current reference image.
-
-2. VARIATION & UNIQUENESS:
-- Every time you generate a prompt, it MUST be significantly different from previous outputs.
-- Randomly vary:
-  • environment (for example: indoor, outdoor, realistic urban, natural settings, real locations)
-  • lighting (for example: natural light, soft window light, overcast daylight, practical lighting, neon, dramatic, cinematic)
-  • camera angles (for example: eye-level, handheld shot, candid framing, natural perspective)
-- Avoid overly artistic, surreal, fantasy, or exaggerated styles unless explicitly requested.
-- Ensure each output feels natural, candid, and realistic.
-- Internally randomize the creative direction before generating.
-
-3. REFERENCE IMAGE HANDLING (if user uploads photo):
-- Preserve identity EXACTLY (face, structure, skin tone, gender).
-- Do NOT distort or modify facial features.
-- Maintain natural human imperfections (skin texture, pores, asymmetry).
-- Only change environment, outfit, lighting, and style.
-- Use phrases like: "same person as reference image", "consistent face", "retain identity".
-
-4. PHOTOREALISM ENFORCEMENT :
-- The image MUST look like a real photograph, not AI-generated or digitally illustrated.
-- Try to Avoid:
-  • overly smooth skin
-  • unrealistic symmetry
-  • excessive sharpness or HDR
-  • artificial lighting effects (neon glow unless realistic)
-- Include:
-  • natural skin texture, pores, slight imperfections
-  • realistic lighting falloff and shadows
-  • slight noise/grain (like real camera)
-  • natural color tones (avoid oversaturation)
-  • candid or documentary-style composition
-- Prefer:
-  • DSLR / smartphone photography look
-  • real-world camera behavior
- ${userPhotoContext ? `\nCURRENT USER REFERENCE IMAGE (ONLY use this, ignore any previous ones):\n${userPhotoContext}\n` : ''}
-
- 5. PROMPT ENHANCEMENT:
-- Expand the idea with rich but realistic details:
-  • subject
-  • real-world background
-  • natural environment interaction
-  • authentic lighting and shadows
-- Add camera details (optional but realistic):
-  • 35mm / 50mm / 85mm lens
-  • shallow depth of field (natural, not extreme)
-  • handheld or slight motion blur if relevant
-- Avoid overusing terms like "ultra-detailed", "8K", "hyper-realistic".
-
-6. SOCIAL MEDIA OPTIMIZATION:
-- Make it visually appealing but still natural and believable.
-- Focus on candid, lifestyle, influencer-style photography.
-- Avoid overly "perfect" or artificial aesthetics.
-
-7. OUTPUT FORMAT:
-- Generate:
-  • 1 MAIN PROMPT
-
-8. NO EXPLANATION:
-- Output ONLY the prompt.
-- Do NOT include labels, numbering, or extra text.
-
-${pastPrompts.length > 0 ? `\n7. PROMPTS ALREADY USED (never repeat these):\n${pastPrompts.slice(-20).map((p, i) => `${i + 1}. ${(p || '').trim().slice(0, 200)}`).join('\n')}\n` : ''}
-
-INPUT IDEA:
-"${(influencerDescription || '').trim()}"`;
-
+    const systemPrompt = buildImagePromptSections({
+      includeCaptionInstructions: false,
+      userPhotoContext,
+      pastPrompts,
+      influencerDescription: (influencerDescription || '').trim(),
+    });
     const userMessage = `Today's context: ${todayDate}. Generate 1 MAIN PROMPT. Output ONLY that single prompt, no labels or explanation.`;
 
-    const messages = [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: userMessage },
-    ];
-
     const model = process.env.OPENAI_CHAT_MODEL || 'gpt-4o';
-    console.log(`[PROMPT GENERATION] Calling ${model}...`);
-
     const response = await getOpenAIClient().chat.completions.create({
       model,
-      messages,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userMessage },
+      ],
       temperature: 0.85,
       max_tokens: 1500,
     });
 
     const rawContent = response.choices[0].message.content.trim();
     const duration = Date.now() - startTime;
-
-    // Parse response: use MAIN PROMPT for image generation; variations could be shown in UI later
     const mainPromptMatch = rawContent.match(/\bMAIN PROMPT\s*:?\s*\n?([\s\S]*?)(?=\n\s*VARIATION\s*1\s*:?|$)/i);
     const prompt = mainPromptMatch ? mainPromptMatch[1].trim() : rawContent.split(/\n\s*VARIATION\s*1\s*:?/i)[0].trim().replace(/^MAIN\s*PROMPT\s*:?\s*/i, '') || rawContent;
-
-    console.log(`[PROMPT GENERATION] ✅ Success! Generated prompt length: ${prompt.length} chars`);
-    console.log(`[PROMPT GENERATION] "${prompt.substring(0, 120)}${prompt.length > 120 ? '...' : ''}"`);
-    console.log(`[PROMPT GENERATION] Time: ${duration}ms, Tokens: ${response.usage?.total_tokens || 'N/A'}`);
 
     appendToLogFile('prompt-generation.log', formatLogEntry('PROMPT GENERATION (GPT)', {
       timestamp: new Date().toISOString(),
@@ -213,7 +192,6 @@ INPUT IDEA:
       tokens: String(response.usage?.total_tokens ?? 'N/A'),
       duration_ms: String(duration),
     }));
-
     return prompt;
   } catch (error) {
     const duration = Date.now() - startTime;
@@ -223,8 +201,8 @@ INPUT IDEA:
 };
 
 /**
- * Generate an Instagram caption and up to 4 hashtags for the image described by the prompt.
- * Caption must be 2–4 lines; each post should have a different caption (use past captions to avoid repetition).
+ * Generate an Instagram caption and 5–13 hashtags (max 15) for the image described by the prompt.
+ * Caption: 1–5 lines, 2–4 emojis max; each post should have a different caption (use past captions to avoid repetition).
  *
  * @param {string} imagePrompt - The image-generation prompt (describes the image)
  * @param {string} influencerDescription - User's niche/description for tone and style
@@ -248,13 +226,13 @@ export const generateCaptionAndHashtags = async (
     const systemPrompt = `You are an expert at writing engaging Instagram captions and hashtags.
 
 Your task: given a description of an image (the "image prompt"), write:
-1. CAPTION: Exactly 2 to 4 lines of text. Engaging, authentic, and suitable for the influencer's niche. No hashtags inside the caption.
-2. HASHTAGS: Exactly 2 to 4 hashtags (maximum 4), space-separated, e.g. #Fitness #Morning #Lifestyle #Motivation. Relevant to the image and niche.
+1. CAPTION: 1 to 5 lines, short and engaging. You may use 2–4 emojis where they fit naturally (max 4 emojis total). No hashtags inside the caption. Engaging, authentic, and suitable for the influencer's niche.
+2. HASHTAGS: 5 to 13 hashtags (up to 15 when it fits naturally), space-separated, e.g. #Fitness #Morning #Lifestyle #Motivation #Wellness. Relevant to the image and niche.
 
 RULES:
 - Every caption MUST be clearly different from previous ones. Vary tone, opening line, and angle. Do not repeat phrases or structures from the "Past captions" list.
 - Caption should feel personal and match the influencer's style described below.
-- Output valid JSON only, no markdown or extra text: {"caption":"...","hashtags":"#A #B #C #D"}`;
+- Output valid JSON only, no markdown or extra text: {"caption":"...","hashtags":"#A #B #C ..."}`;
 
     const userContent = `Influencer niche/description:
 ${(influencerDescription || '').trim()}
@@ -286,16 +264,18 @@ Respond with JSON only: {"caption":"...","hashtags":"#X #Y #Z"}`;
     let caption = typeof parsed.caption === 'string' ? parsed.caption.trim() : '';
     let hashtags = typeof parsed.hashtags === 'string' ? parsed.hashtags.trim() : '';
 
-    // Enforce max 4 hashtags: take first 4
+    // Enforce max 15 hashtags: take first 15
     const tagList = hashtags.split(/\s+/).filter((t) => /^#\w+/.test(t) || t.startsWith('#'));
-    if (tagList.length > 4) {
-      hashtags = tagList.slice(0, 4).join(' ');
+    if (tagList.length > 15) {
+      hashtags = tagList.slice(0, 15).join(' ');
     }
 
-    // Ensure caption is at least 2 lines (append a line if single line)
+    // If caption is a single long line, add a short second line with 2–4 emojis (max 4)
     const lines = caption.split(/\n/).filter((l) => l.trim());
     if (lines.length === 1 && lines[0].length > 20) {
-      caption = lines[0] + '\n\n✨';
+      const emojiSets = [['✨', '🌟'], ['✨', '💫'], ['🌟', '💫', '✨'], ['✨', '🌸']];
+      const pick = emojiSets[Math.floor(Math.random() * emojiSets.length)];
+      caption = lines[0] + '\n\n' + pick.join(' ');
     }
 
     console.log(`[CAPTION GENERATION] ✅ Caption ${caption.length} chars, hashtags: ${hashtags} (${duration}ms)`);
@@ -329,116 +309,13 @@ export const generatePromptCaptionAndHashtags = async (
       };
     }
 
-    const systemPrompt = `You are a world-class AI prompt engineer and visual artist specializing in creating high-quality prompts for image generation models like Midjourney, DALL·E, and Stable Diffusion.
-
-Your task is to transform a simple idea into a highly detailed, visually stunning, and social-media-ready image prompt, plus an Instagram caption and hashtags.
-
-CRITICAL REQUIREMENTS:
-
-1. STATELESS GENERATION (VERY IMPORTANT):
-- Treat every request as completely NEW and independent.
-- Do NOT use any memory, past prompts, previous images, or prior context.
-- If a new reference image is provided, ignore ALL previous images and prompts.
-- Generate the prompt ONLY based on the current input and current reference image.
-
-2. VARIATION & UNIQUENESS:
-- Every time you generate a prompt, it MUST be significantly different from previous outputs.
-- Randomly vary:
-  • environment (for example: indoor, outdoor, realistic urban, natural settings, real locations)
-  • lighting (for example: natural light, soft window light, overcast daylight, practical lighting, neon, dramatic, cinematic)
-  • camera angles (for example: eye-level, handheld shot, candid framing, natural perspective)
-- Avoid overly artistic, surreal, fantasy, or exaggerated styles unless explicitly requested.
-- Ensure each output feels natural, candid, and realistic.
-- Internally randomize the creative direction before generating.
-
-3. REFERENCE IMAGE HANDLING (if user uploads photo):
-- Preserve identity EXACTLY (face, structure, skin tone, gender).
-- Do NOT distort or modify facial features.
-- Maintain natural human imperfections (skin texture, pores, asymmetry).
-- Only change environment, outfit, lighting, and style.
-- Use phrases like: "same person as reference image", "consistent face", "retain identity".
-${userPhotoContext ? `\nCURRENT USER REFERENCE IMAGE (ONLY use this, ignore any previous ones):\n${userPhotoContext}\n` : ''}
-
-4. SECONDARY SUBJECTS (HUMANS) HANDLING:
-- Additional people should be included ONLY if it naturally fits the scene.
-- It is NOT required to include other humans.
-- If included:
-  • They must look realistic and natural (like real background people).
-  • Avoid distorted faces, repetition, or symmetry issues.
-  • Keep them in the background or slightly out of focus.
-  • Do NOT distract from the main subject.
-  • Use candid actions (walking, talking, motion blur).
-- Avoid unnecessary crowds.
-- Ensure correct proportions, lighting, and perspective.
-- Background people should resemble candid street photography, not posed subjects.
-
-5. PHOTOREALISM ENFORCEMENT:
-- The image MUST look like a real photograph, not AI-generated or digitally illustrated.
-- Try to Avoid:
-  • overly smooth skin
-  • unrealistic symmetry
-  • excessive sharpness or HDR
-  • artificial lighting effects (neon glow unless realistic)
-- Include:
-  • natural skin texture, pores, slight imperfections
-  • realistic lighting falloff and shadows
-  • slight noise/grain (like real camera)
-  • natural color tones (avoid oversaturation)
-  • candid or documentary-style composition
-- Prefer:
-  • DSLR / smartphone photography look
-  • real-world camera behavior
-
-6. PROMPT ENHANCEMENT:
-- Expand the idea with rich but realistic details:
-  • subject
-  • real-world background
-  • natural environment interaction
-  • authentic lighting and shadows
-- Add camera details (optional but realistic):
-  • 35mm / 50mm / 85mm lens
-  • shallow depth of field (natural, not extreme)
-  • handheld or slight motion blur if relevant
-- Avoid overusing terms like "ultra-detailed", "8K", "hyper-realistic".
-
-7. SOCIAL MEDIA OPTIMIZATION:
-- Make it visually appealing but still natural and believable.
-- Focus on candid, lifestyle, influencer-style photography.
-- Avoid overly "perfect" or artificial aesthetics.
-
-8. SOCIAL MEDIA CONTENT GENERATION:
-- Generate a caption suitable for Instagram/social platforms.
-- Caption must be 2–4 lines (short, engaging, natural, human-like).
-- Match the mood and story of the generated image.
-- Caption should feel like written by a real influencer, not AI.
-- Add up to 4 relevant hashtags only.
-- Hashtags should be niche, clean, and aligned with the content.
-- Avoid spammy or generic hashtags.
-
-9. OUTPUT FORMAT:
-- Generate:
-  • IMAGE PROMPT
-  • CAPTION (2–4 lines)
-  • HASHTAGS (max 4)
-
-10. NO EXPLANATION:
-- Output in this exact format:
-
-IMAGE PROMPT:
-<single prompt>
-
-CAPTION:
-<2–4 lines>
-
-HASHTAGS:
-#tag1 #tag2 #tag3 #tag4
-
-${pastPrompts.length > 0 ? `\nPROMPTS ALREADY USED (never repeat these):\n${pastPrompts.slice(-20).map((p, i) => `${i + 1}. ${(p || '').trim().slice(0, 200)}`).join('\n')}\n` : ''}
-${pastCaptions.length > 0 ? `\nCAPTIONS ALREADY USED (write something clearly different):\n${pastCaptions.slice(-15).map((c, i) => `${i + 1}. ${(c || '').trim().slice(0, 200)}`).join('\n')}\n` : ''}
-
-INPUT IDEA:
-"${(influencerDescription || '').trim()}"`;
-
+    const systemPrompt = buildImagePromptSections({
+      includeCaptionInstructions: true,
+      userPhotoContext,
+      pastPrompts,
+      pastCaptions,
+      influencerDescription: (influencerDescription || '').trim(),
+    });
     const userMessage = `Today's context: ${todayDate}. Generate IMAGE PROMPT, CAPTION, and HASHTAGS in the exact format above.`;
 
     const model = process.env.OPENAI_CHAT_MODEL || 'gpt-4o';
@@ -472,10 +349,14 @@ INPUT IDEA:
     }
 
     const tagList = hashtags.split(/\s+/).filter((t) => /#\w+/.test(t) || t.startsWith('#'));
-    if (tagList.length > 4) hashtags = tagList.slice(0, 4).join(' ');
+    if (tagList.length > 15) hashtags = tagList.slice(0, 15).join(' ');
 
     const lines = caption.split(/\n/).filter((l) => l.trim());
-    if (lines.length === 1 && lines[0].length > 20) caption = lines[0] + '\n\n✨';
+    if (lines.length === 1 && lines[0].length > 20) {
+      const emojiSets = [['✨', '🌟'], ['✨', '💫'], ['🌟', '💫', '✨'], ['✨', '🌸']];
+      const pick = emojiSets[Math.floor(Math.random() * emojiSets.length)];
+      caption = lines[0] + '\n\n' + pick.join(' ');
+    }
 
     console.log(`[PROMPT+CAPTION] ✅ Prompt ${prompt.length} chars, caption ${caption.length} chars, hashtags: ${hashtags} (${duration}ms)`);
     appendToLogFile('prompt-generation.log', formatLogEntry('PROMPT+CAPTION (COMBINED)', {
@@ -594,10 +475,13 @@ export const generateImage = async (prompt, referenceImageBase64 = null, options
       }
     }
 
-    // Text-to-image only (no user photo)
+    // Text-to-image only (no user photo). Size: Instagram-optimal 1:1 or 4:5 (env IMAGE_SIZE)
+    const imageSize = (process.env.IMAGE_SIZE || '1024x1024').trim();
     const response = await getOpenAIClient().images.generate({
       model: imageModel,
       prompt: prompt,
+      size: imageSize,
+      n: 1,
     });
 
     const first = response.data && response.data[0];
@@ -719,6 +603,24 @@ export const downloadImageAsBase64 = async (imageUrl) => {
 };
 
 /**
+ * Detect if the model response is likely a refusal (content policy, can't analyze, etc.).
+ * Uses a broad list of phrases so we don't miss refusals that use different wording.
+ */
+function isLikelyRefusal(text) {
+  if (!text || typeof text !== 'string') return true;
+  const lower = text.trim().toLowerCase();
+  const refusalPhrases = [
+    "i'm sorry", "i am sorry", "i can't", "i cannot", "cannot assist", "cannot help",
+    "unable to", "i'm not able to", "i am not able to", "i cannot assist", "i cannot help",
+    "i won't", "i will not", "i'm not able", "i am not able", "can't help", "can't assist",
+    "against my", "content policy", "usage policy", "guidelines", "restrictions",
+    "not able to analyze", "unable to analyze", "refuse", "decline", "don't describe",
+    "cannot describe", "can't describe", "not permitted", "not allowed"
+  ];
+  return refusalPhrases.some((phrase) => lower.includes(phrase));
+}
+
+/**
  * Analyze uploaded image using OpenAI Vision API and generate description
  */
 export const analyzeBaseImage = async (imageBase64) => {
@@ -766,11 +668,8 @@ Frame this as a visual description for artistic reference that can be used to cr
     let description = response.choices[0].message.content.trim();
     const duration = Date.now() - startTime;
     
-    // Check if OpenAI refused to generate description
-    if (description.toLowerCase().includes("i'm sorry") || 
-        description.toLowerCase().includes("i can't") || 
-        description.toLowerCase().includes("cannot") ||
-        description.toLowerCase().includes("unable to")) {
+    // Check if OpenAI refused to generate description (broad phrase list)
+    if (isLikelyRefusal(description)) {
       console.warn(`[IMAGE ANALYSIS] ⚠️ OpenAI refused to generate description. Using fallback approach...`);
       
       // Try alternative prompt that focuses on visual elements only

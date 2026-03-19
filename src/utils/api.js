@@ -119,8 +119,9 @@ export const api = {
     });
   },
 
-  async getContentHistory() {
-    return this.request('/content/history', {
+  async getContentHistory(page = 1, limit = 20) {
+    const params = new URLSearchParams({ page: String(page), limit: String(limit) });
+    return this.request(`/content/history?${params}`, {
       method: 'GET',
     });
   },
@@ -138,6 +139,21 @@ export const api = {
 
   async getInstagramConnectUrl() {
     return this.request('/instagram/connect', { method: 'GET' });
+  },
+
+  async getSettings() {
+    return this.request('/content/settings', { method: 'GET' });
+  },
+
+  async updateSettings({ autoPosting }) {
+    return this.request('/content/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ autoPosting }),
+    });
+  },
+
+  async postNow() {
+    return this.request('/content/post-now', { method: 'POST' });
   },
 
 };

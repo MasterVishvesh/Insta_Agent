@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react'
+import toast from 'react-hot-toast'
 import { useAuth } from '../context/AuthContext'
 import { useTheme } from '../context/ThemeContext'
 import { api } from '../utils/api'
@@ -8,9 +9,10 @@ function Dashboard() {
   const { user, logout } = useAuth()
   const { isDark, toggleTheme } = useTheme()
   const [description, setDescription] = useState('')
-  const [caption, setCaption] = useState('☀️ Morning zen!! Starting the day with some peaceful rooftop yoga. Breathe in positivity! 🧘‍♀️')
-  const [hashtags, setHashtags] = useState('#SunriseYoga #MindfulMorning #FitnessJourney')
+  const [caption, setCaption] = useState('')
+  const [hashtags, setHashtags] = useState('')
   const [isConnected, setIsConnected] = useState(false)
+  const [instagramTokenExpired, setInstagramTokenExpired] = useState(false)
   const [isAutoPosting, setIsAutoPosting] = useState(true)
   const [scheduledTime, setScheduledTime] = useState('10:00 AM')
   const [progress, setProgress] = useState(0)
@@ -21,10 +23,14 @@ function Dashboard() {
   const [latestContent, setLatestContent] = useState(null)
   const [firstImageGenerated, setFirstImageGenerated] = useState(false)
   const [contentHistory, setContentHistory] = useState([])
+  const [historyPage, setHistoryPage] = useState(1)
+  const [hasMoreHistory, setHasMoreHistory] = useState(false)
+  const [loadingMoreHistory, setLoadingMoreHistory] = useState(false)
   const [hasReferencePhoto, setHasReferencePhoto] = useState(false)
   const [isUploadingPhoto, setIsUploadingPhoto] = useState(false)
   const [isRemovingPhoto, setIsRemovingPhoto] = useState(false)
   const [showPostPreview, setShowPostPreview] = useState(false)
+  const [isPostingNow, setIsPostingNow] = useState(false)
 
   // Load user data on mount
   useEffect(() => {
@@ -38,11 +44,11 @@ function Dashboard() {
     if (instagram === 'connected') {
       setIsConnected(true)
       window.history.replaceState({}, '', window.location.pathname)
-      alert('Instagram connected! Scheduled posts will go to your account.')
+      toast.success('Instagram connected! Scheduled posts will go to your account.')
     } else if (instagram === 'error') {
       const msg = params.get('message') || 'Connection failed'
       window.history.replaceState({}, '', window.location.pathname)
-      alert('Instagram connect failed: ' + decodeURIComponent(msg))
+      toast.error('Instagram connect failed: ' + decodeURIComponent(msg))
     }
   }, [])
 
@@ -58,8 +64,17 @@ function Dashboard() {
       try {
         const igStatus = await api.getInstagramStatus()
         setIsConnected(igStatus.connected === true)
+        setInstagramTokenExpired(igStatus.tokenExpired === true)
       } catch (_) {
         setIsConnected(false)
+        setInstagramTokenExpired(false)
+      }
+
+      try {
+        const settings = await api.getSettings()
+        setIsAutoPosting(settings.autoPosting !== false)
+      } catch (_) {
+        setIsAutoPosting(true)
       }
 
       if (!skipLatestContent) {
@@ -74,9 +89,11 @@ function Dashboard() {
         }
       }
 
-      const historyData = await api.getContentHistory()
+      const historyData = await api.getContentHistory(1, 20)
       if (historyData.history) {
         setContentHistory(historyData.history)
+        setHistoryPage(1)
+        setHasMoreHistory(historyData.hasMore === true)
       }
     } catch (error) {
       console.error('Error loading user data:', error)
@@ -89,9 +106,9 @@ function Dashboard() {
     try {
       await api.updateDescription(description)
       setIsEditingDescription(false)
-      alert('Description saved successfully!')
+      toast.success('Description saved successfully!')
     } catch (error) {
-      alert('Failed to save description: ' + error.message)
+      toast.error('Failed to save description: ' + error.message)
     }
   }
 
@@ -120,13 +137,13 @@ function Dashboard() {
         setCaption(result.caption || '')
         setHashtags(result.hashtags || '')
         setFirstImageGenerated(true)
-        alert(result.message || 'Content generated successfully!')
+        toast.success(result.message || 'Content generated successfully!')
         await loadUserData({ skipLatestContent: true })
       } else {
-        alert(result.message || 'Failed to generate content')
+        toast.error(result.message || 'Failed to generate content')
       }
     } catch (error) {
-      alert('Error: ' + error.message)
+      toast.error('Error: ' + error.message)
       setProgress(0)
     } finally {
       setIsGenerating(false)
@@ -135,15 +152,15 @@ function Dashboard() {
 
   const handleSaveCaption = async () => {
     if (!latestContent?.id) {
-      alert('No content to update. Generate content first.')
+      toast.error('No content to update. Generate content first.')
       return
     }
     try {
       await api.updateCaption(latestContent.id, caption, hashtags)
       setIsEditingCaption(false)
-      alert('Caption saved successfully!')
+      toast.success('Caption saved successfully!')
     } catch (error) {
-      alert('Failed to save caption: ' + error.message)
+      toast.error('Failed to save caption: ' + error.message)
     }
   }
 
@@ -151,17 +168,43 @@ function Dashboard() {
     handleGenerateContent()
   }
 
-  const handleToggleAutoPosting = () => {
-    setIsAutoPosting(!isAutoPosting)
-    alert(isAutoPosting ? 'Auto-posting paused' : 'Auto-posting resumed')
+  const handleToggleAutoPosting = async () => {
+    try {
+      const next = !isAutoPosting
+      await api.updateSettings({ autoPosting: next })
+      setIsAutoPosting(next)
+      toast.success(next ? 'Auto-posting resumed' : 'Auto-posting paused')
+    } catch (error) {
+      toast.error('Failed to update setting: ' + error.message)
+    }
   }
 
   const handlePostNow = () => {
     if (!latestContent?.image_url) {
-      alert('Generate content first — there is no image to post yet.')
+      toast.error('Generate content first — there is no image to post yet.')
       return
     }
     setShowPostPreview(true)
+  }
+
+  const loadMoreHistory = async () => {
+    if (loadingMoreHistory || !hasMoreHistory) return
+    try {
+      setLoadingMoreHistory(true)
+      const nextPage = historyPage + 1
+      const data = await api.getContentHistory(nextPage, 20)
+      if (data.history?.length) {
+        setContentHistory((prev) => [...prev, ...data.history])
+        setHistoryPage(nextPage)
+        setHasMoreHistory(data.hasMore === true)
+      } else {
+        setHasMoreHistory(false)
+      }
+    } catch (err) {
+      toast.error(err.message || 'Failed to load more')
+    } finally {
+      setLoadingMoreHistory(false)
+    }
   }
 
   const handleOpenInstagram = () => {
@@ -172,7 +215,7 @@ function Dashboard() {
   const handleReferencePhotoChange = async (e) => {
     const file = e.target?.files?.[0]
     if (!file || !file.type.startsWith('image/')) {
-      alert('Please select an image file (JPEG, PNG, etc.)')
+      toast.error('Please select an image file (JPEG, PNG, etc.)')
       return
     }
     try {
@@ -189,10 +232,10 @@ function Dashboard() {
       })
       await api.uploadReferencePhoto(base64)
       setHasReferencePhoto(true)
-      alert('Reference photo saved! Future generated images can use your style or likeness.')
+      toast.success('Reference photo saved! Future generated images can use your style or likeness.')
       e.target.value = ''
     } catch (err) {
-      alert('Upload failed: ' + (err.message || 'Unknown error'))
+      toast.error('Upload failed: ' + (err.message || 'Unknown error'))
     } finally {
       setIsUploadingPhoto(false)
     }
@@ -205,9 +248,9 @@ function Dashboard() {
       setIsRemovingPhoto(true)
       await api.removeReferencePhoto()
       setHasReferencePhoto(false)
-      alert('Reference photo removed. It will not be sent to any AI model.')
+      toast.success('Reference photo removed. It will not be sent to any AI model.')
     } catch (err) {
-      alert('Failed to remove photo: ' + (err.message || 'Unknown error'))
+      toast.error('Failed to remove photo: ' + (err.message || 'Unknown error'))
     } finally {
       setIsRemovingPhoto(false)
     }
@@ -237,6 +280,30 @@ function Dashboard() {
           </div>
         </div>
 
+        {/* Token expired nudge (Task 17) */}
+        {instagramTokenExpired && isConnected && (
+          <div className="mb-4 p-4 rounded-xl bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-700 flex items-center justify-between gap-4">
+            <p className="text-amber-800 dark:text-amber-200 text-sm font-medium">
+              Your Instagram connection expired. Reconnect to post to Instagram again.
+            </p>
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  const { redirectUrl } = await api.getInstagramConnectUrl()
+                  if (redirectUrl) window.location.href = redirectUrl
+                  else toast.error('Instagram connect not configured.')
+                } catch (e) {
+                  toast.error(e.message || 'Could not start Instagram connect')
+                }
+              }}
+              className="shrink-0 px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-lg text-sm font-medium"
+            >
+              Reconnect Instagram
+            </button>
+          </div>
+        )}
+
         {/* Main Content - Two Column Layout */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
           {/* Left Column */}
@@ -263,9 +330,9 @@ function Dashboard() {
                         try {
                           const { redirectUrl } = await api.getInstagramConnectUrl()
                           if (redirectUrl) window.location.href = redirectUrl
-                          else alert('Instagram connect not configured. See INSTAGRAM_SETUP.md.')
+                          else toast.error('Instagram connect not configured. See INSTAGRAM_SETUP.md.')
                         } catch (e) {
-                          alert(e.message || 'Could not start Instagram connect')
+                          toast.error(e.message || 'Could not start Instagram connect')
                         }
                       }}
                       className="px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg text-sm"
@@ -446,8 +513,12 @@ function Dashboard() {
                 </div>
               ) : (
                 <div>
-                  <p className="text-gray-700 dark:text-gray-300 mb-3 whitespace-pre-wrap leading-relaxed">{caption}</p>
-                  <p className="text-blue-600 dark:text-blue-400 mb-4 font-medium">{hashtags}</p>
+                  <p className="text-gray-700 dark:text-gray-300 mb-3 whitespace-pre-wrap leading-relaxed">
+                    {caption || (latestContent ? '' : 'Caption will appear here after you generate content.')}
+                  </p>
+                  <p className="text-blue-600 dark:text-blue-400 mb-4 font-medium">
+                    {hashtags || (latestContent ? '' : 'Hashtags will appear here.')}
+                  </p>
                   <button
                     onClick={() => setIsEditingCaption(true)}
                     className="w-full bg-blue-500 hover:bg-blue-600 text-white font-semibold py-2.5 px-4 rounded-lg transition-colors"
@@ -546,6 +617,19 @@ function Dashboard() {
                   </div>
                 </div>
               ))}
+              {hasMoreHistory && (
+                <div className="pt-2">
+                  <button
+                    type="button"
+                    onClick={loadMoreHistory}
+                    disabled={loadingMoreHistory}
+                    className="w-full py-2.5 px-4 rounded-lg border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 font-medium hover:bg-gray-50 dark:hover:bg-gray-700/50 disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+                  >
+                    {loadingMoreHistory ? <FaSpinner className="animate-spin" /> : null}
+                    {loadingMoreHistory ? 'Loading...' : 'Load more'}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -604,13 +688,40 @@ function Dashboard() {
               <p className="text-xs text-gray-500 dark:text-gray-400">
                 Save caption changes with &quot;Save Caption&quot; before posting so Instagram gets the latest text.
               </p>
-              <button
-                type="button"
-                onClick={() => setShowPostPreview(false)}
-                className="w-full py-3 rounded-xl bg-gray-800 dark:bg-gray-600 hover:bg-gray-700 dark:hover:bg-gray-500 text-white font-semibold transition-colors"
-              >
-                Close
-              </button>
+              <div className="flex flex-col gap-2">
+                <button
+                  type="button"
+                  disabled={!isConnected || isPostingNow}
+                  onClick={async () => {
+                    if (!isConnected) {
+                      toast.error('Connect Instagram first to post.')
+                      return
+                    }
+                    try {
+                      setIsPostingNow(true)
+                      const result = await api.postNow()
+                      setShowPostPreview(false)
+                      toast.success(result.message || 'Posted to Instagram!')
+                      await loadUserData()
+                    } catch (err) {
+                      toast.error(err.message || 'Failed to post')
+                    } finally {
+                      setIsPostingNow(false)
+                    }
+                  }}
+                  className="w-full py-3 rounded-xl bg-pink-500 hover:bg-pink-600 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold transition-colors flex items-center justify-center gap-2"
+                >
+                  {isPostingNow ? <FaSpinner className="animate-spin" /> : null}
+                  {isPostingNow ? 'Posting…' : 'Post to Instagram now'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowPostPreview(false)}
+                  className="w-full py-3 rounded-xl bg-gray-800 dark:bg-gray-600 hover:bg-gray-700 dark:hover:bg-gray-500 text-white font-semibold transition-colors"
+                >
+                  Close
+                </button>
+              </div>
             </div>
           </div>
         </div>

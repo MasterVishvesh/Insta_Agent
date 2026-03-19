@@ -1,35 +1,24 @@
 import express from 'express';
+import rateLimit from 'express-rate-limit';
 import { generateContentForUser, getLatestContent, getContentHistory, generatePromptOnly, approveAndGenerateImage, updateContentCaption } from '../services/contentService.js';
 import { analyzeBaseImage } from '../services/openaiService.js';
+import { publishScheduledContent } from '../services/instagramService.js';
 import { pool } from '../config/database.js';
+import { verifyToken } from '../middleware/auth.js';
 
 const router = express.Router();
 
-import jwt from 'jsonwebtoken';
-
-// Middleware to verify JWT token
-const verifyToken = async (req, res, next) => {
-  try {
-    const token = req.headers.authorization?.split(' ')[1];
-
-    if (!token) {
-      return res.status(401).json({ error: 'No token provided' });
-    }
-
-    const decoded = jwt.verify(
-      token,
-      process.env.JWT_SECRET || 'your-secret-key-change-in-production'
-    );
-
-    req.userId = decoded.userId;
-    next();
-  } catch (error) {
-    res.status(401).json({ error: 'Invalid token' });
-  }
-};
+// 10 requests per 20 minutes for expensive OpenAI endpoints
+const expensiveEndpointLimiter = rateLimit({
+  windowMs: 20 * 60 * 1000,
+  max: 10,
+  message: { error: 'Too many requests. Limit: 10 per 20 minutes. Try again later.' },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
 
 // Generate content for current user (legacy: prompt + image in one step)
-router.post('/generate', verifyToken, async (req, res) => {
+router.post('/generate', expensiveEndpointLimiter, verifyToken, async (req, res) => {
   try {
     const result = await generateContentForUser(req.userId);
     res.json(result);
@@ -40,7 +29,7 @@ router.post('/generate', verifyToken, async (req, res) => {
 });
 
 // Step 1: Generate prompt only (for user to review). Does not consume daily slot.
-router.post('/generate-prompt', verifyToken, async (req, res) => {
+router.post('/generate-prompt', expensiveEndpointLimiter, verifyToken, async (req, res) => {
   try {
     const result = await generatePromptOnly(req.userId);
     res.json(result);
@@ -51,13 +40,73 @@ router.post('/generate-prompt', verifyToken, async (req, res) => {
 });
 
 // Step 2: Approve prompt and generate image. Consumes daily slot.
-router.post('/approve-and-generate-image', verifyToken, async (req, res) => {
+router.post('/approve-and-generate-image', expensiveEndpointLimiter, verifyToken, async (req, res) => {
   try {
     const { prompt } = req.body;
     const result = await approveAndGenerateImage(req.userId, prompt);
     res.json(result);
   } catch (error) {
     console.error('Error approving and generating image:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Get user settings (auto-posting toggle)
+router.get('/settings', verifyToken, async (req, res) => {
+  try {
+    const result = await pool.query(
+      'SELECT auto_schedule_enabled FROM users WHERE id = $1',
+      [req.userId]
+    );
+    if (result.rows.length === 0) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+    const enabled = result.rows[0].auto_schedule_enabled;
+    res.json({ autoPosting: enabled !== false });
+  } catch (error) {
+    console.error('Error fetching settings:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Update user settings (auto-posting toggle)
+router.put('/settings', verifyToken, async (req, res) => {
+  try {
+    const { autoPosting } = req.body;
+    if (typeof autoPosting !== 'boolean') {
+      return res.status(400).json({ error: 'autoPosting (boolean) is required' });
+    }
+    await pool.query(
+      'UPDATE users SET auto_schedule_enabled = $1 WHERE id = $2',
+      [autoPosting, req.userId]
+    );
+    res.json({ success: true, autoPosting, message: autoPosting ? 'Auto-posting enabled' : 'Auto-posting paused' });
+  } catch (error) {
+    console.error('Error updating settings:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Post latest content to Instagram now (manual post)
+router.post('/post-now', verifyToken, async (req, res) => {
+  try {
+    const content = await getLatestContent(req.userId);
+    if (!content) {
+      return res.status(400).json({ success: false, message: 'No content to post. Generate content first.' });
+    }
+    if (!content.image_url) {
+      return res.status(400).json({ success: false, message: 'No image to post. Generate content first.' });
+    }
+    if (content.status === 'posted') {
+      return res.status(400).json({ success: false, message: 'This content was already posted to Instagram.' });
+    }
+    const result = await publishScheduledContent(req.userId, content);
+    if (!result.success) {
+      return res.status(400).json({ success: false, message: result.message || 'Failed to post' });
+    }
+    res.json({ success: true, message: result.message || 'Posted to Instagram!' });
+  } catch (error) {
+    console.error('Error posting now:', error);
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -76,11 +125,13 @@ router.get('/latest', verifyToken, async (req, res) => {
   }
 });
 
-// Get content history for current user
+// Get content history for current user (paginated)
 router.get('/history', verifyToken, async (req, res) => {
   try {
-    const history = await getContentHistory(req.userId);
-    res.json({ history });
+    const page = req.query.page ? parseInt(req.query.page, 10) : 1;
+    const limit = req.query.limit ? parseInt(req.query.limit, 10) : 20;
+    const { rows, total, hasMore } = await getContentHistory(req.userId, { page, limit });
+    res.json({ history: rows, total, hasMore });
   } catch (error) {
     console.error('Error fetching content history:', error);
     res.status(500).json({ error: 'Internal server error' });

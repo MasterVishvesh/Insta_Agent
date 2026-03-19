@@ -26,7 +26,8 @@ pool.on('connect', () => {
 
 pool.on('error', (err) => {
   console.error('❌ Unexpected error on idle client', err);
-  process.exit(-1);
+  // Do not exit: allow process to keep running; connections will be recreated.
+  // In production, a process manager can restart if needed.
 });
 
 /**
@@ -76,6 +77,17 @@ export const initializeDatabase = async () => {
     `);
     console.log('✅ Content history table created/verified');
 
+    // Daily generation slots (for ALLOW_DAILY_GENERATIONS limit; survives restart — Task 12)
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS daily_generation_slots (
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        slot_date DATE NOT NULL,
+        count INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (user_id, slot_date)
+      );
+    `);
+    console.log('✅ daily_generation_slots table created/verified');
+
     // Add caption & hashtags columns if missing (existing DBs; works on PostgreSQL 11+)
     try {
       await pool.query(`
@@ -112,6 +124,9 @@ export const initializeDatabase = async () => {
           END IF;
           IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'instagram_user_id') THEN
             ALTER TABLE users ADD COLUMN instagram_user_id VARCHAR(100);
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'instagram_token_expired') THEN
+            ALTER TABLE users ADD COLUMN instagram_token_expired BOOLEAN DEFAULT FALSE;
           END IF;
         END $$;
       `);

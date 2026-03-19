@@ -29,4 +29,10 @@ dist-ssr
 .env.*.local
 server/.env
 
+# Documents/ Readme
+AUDIT.md
+REPORT.md
+INSTAGRAM_SETUP.md
+LIVE_TEST_STEPS.md
+SCHEDULER_TEST.md
 

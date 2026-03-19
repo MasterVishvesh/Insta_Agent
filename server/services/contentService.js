@@ -2,11 +2,9 @@ import { pool } from '../config/database.js';
 import { generateImagePrompt, generateImage, generateCaptionAndHashtags, generatePromptCaptionAndHashtags } from './openaiService.js';
 import { appendToLogFile, formatLogEntry } from '../utils/logger.js';
 
-// In-memory counter for ALLOW_DAILY_GENERATIONS: key = `${userId}:${date}`, value = count
-const dailyGenerationCounts = new Map();
-
 /**
- * Check if user needs new content today
+ * Check if user needs new content today.
+ * When ALLOW_DAILY_GENERATIONS > 0, uses daily_generation_slots table (persists across restarts).
  * @param {number} userId
  * @param {boolean} [consumeSlot=true] - If false, only check without consuming daily slot (for "generate prompt only" step)
  */
@@ -29,10 +27,21 @@ export const shouldGenerateNewContent = async (userId, consumeSlot = true) => {
 
     const dailyLimit = parseInt(process.env.ALLOW_DAILY_GENERATIONS || '0', 10);
     if (dailyLimit > 0) {
-      const key = `${userId}:${today}`;
-      const count = dailyGenerationCounts.get(key) || 0;
+      const slotRes = await pool.query(
+        'SELECT count FROM daily_generation_slots WHERE user_id = $1 AND slot_date = $2::date',
+        [userId, today]
+      );
+      const count = slotRes.rows[0] ? parseInt(slotRes.rows[0].count, 10) : 0;
       if (count < dailyLimit) {
-        if (consumeSlot) dailyGenerationCounts.set(key, count + 1);
+        if (consumeSlot) {
+          await pool.query(
+            `INSERT INTO daily_generation_slots (user_id, slot_date, count)
+             VALUES ($1, $2::date, 1)
+             ON CONFLICT (user_id, slot_date)
+             DO UPDATE SET count = daily_generation_slots.count + 1`,
+            [userId, today]
+          );
+        }
         const type = !user.first_image_generated ? 'preview' : 'post';
         return { shouldGenerate: true, type, reason: `Testing: ${count + 1}/${dailyLimit} today` };
       }
@@ -507,20 +516,38 @@ export const getLatestContent = async (userId) => {
   }
 };
 
+const DEFAULT_HISTORY_LIMIT = 20;
+const MAX_HISTORY_LIMIT = 100;
+
 /**
- * Get all content history for a user
+ * Get content history for a user with pagination.
+ * @param {number} userId
+ * @param {{ page?: number, limit?: number }} [options] - page 1-based, limit per page
+ * @returns {{ rows: object[], total: number, hasMore: boolean }}
  */
-export const getContentHistory = async (userId) => {
+export const getContentHistory = async (userId, options = {}) => {
   try {
+    const page = Math.max(1, parseInt(options.page, 10) || 1);
+    const limit = Math.min(MAX_HISTORY_LIMIT, Math.max(1, parseInt(options.limit, 10) || DEFAULT_HISTORY_LIMIT));
+    const offset = (page - 1) * limit;
+
+    const countResult = await pool.query(
+      'SELECT COUNT(*) AS total FROM content_history WHERE user_id = $1',
+      [userId]
+    );
+    const total = parseInt(countResult.rows[0].total, 10);
+
     const result = await pool.query(
       `SELECT id, date, prompt, caption, hashtags, image_url, type, status, posted_at, created_at
        FROM content_history
        WHERE user_id = $1
-       ORDER BY date DESC`,
-      [userId]
+       ORDER BY date DESC
+       LIMIT $2 OFFSET $3`,
+      [userId, limit, offset]
     );
 
-    return result.rows;
+    const hasMore = offset + result.rows.length < total;
+    return { rows: result.rows, total, hasMore, page, limit };
   } catch (error) {
     console.error('Error fetching content history:', error);
     throw error;

@@ -1,6 +1,7 @@
 import { pool } from '../config/database.js';
 import { markContentAsPosted } from './contentService.js';
 import { appendToLogFile, formatLogEntry } from '../utils/logger.js';
+import { decryptToken } from '../utils/encryption.js';
 
 const META_GRAPH_BASE = 'https://graph.facebook.com/v21.0';
 
@@ -60,7 +61,8 @@ export const publishScheduledContent = async (userId, content, options = {}) => 
     [userId]
   );
   const user = userResult.rows[0];
-  const token = user?.instagram_access_token?.trim();
+  const rawToken = user?.instagram_access_token?.trim();
+  const token = rawToken ? decryptToken(rawToken) : '';
   const igUserId = user?.instagram_user_id?.trim();
 
   if (!token || !igUserId) {
@@ -76,6 +78,26 @@ export const publishScheduledContent = async (userId, content, options = {}) => 
     return { success: false, message: 'PUBLIC_APP_URL not configured' };
   }
 
+  const isTokenExpiredError = (err) => {
+    if (err == null) return false;
+    if (typeof err === 'string') return /access token|token.*expired|invalid.*token|session.*expired/i.test(err);
+    const code = err.code ?? err.error_subcode;
+    const msg = (err.message || '').toLowerCase();
+    if (code === 190 || code === 463) return true;
+    return /access token|token.*expired|invalid.*token|session.*expired/.test(msg);
+  };
+
+  const markTokenExpired = async (uid) => {
+    try {
+      await pool.query(
+        'UPDATE users SET instagram_token_expired = TRUE WHERE id = $1',
+        [uid]
+      );
+    } catch (e) {
+      console.error('[INSTAGRAM] Failed to set token_expired:', e.message);
+    }
+  };
+
   try {
     const createRes = await fetch(
       `${META_GRAPH_BASE}/${igUserId}/media?` +
@@ -89,9 +111,14 @@ export const publishScheduledContent = async (userId, content, options = {}) => 
     const createData = await createRes.json();
 
     if (!createData.id) {
-      const err = createData.error?.message || JSON.stringify(createData);
+      const errObj = createData.error || {};
+      const err = errObj.message || JSON.stringify(createData);
       console.error('[INSTAGRAM] Create container failed:', err);
-      return { success: false, message: err };
+      if (isTokenExpiredError(errObj)) {
+        await markTokenExpired(userId);
+        return { success: false, message: 'Instagram token expired. Please reconnect your account in the app.', tokenExpired: true };
+      }
+      return { success: false, message: typeof err === 'string' ? err : errObj.message || 'Instagram API error' };
     }
 
     const creationId = createData.id;
@@ -107,8 +134,13 @@ export const publishScheduledContent = async (userId, content, options = {}) => 
     const publishData = await publishRes.json();
 
     if (publishData.error) {
-      console.error('[INSTAGRAM] Publish failed:', publishData.error.message);
-      return { success: false, message: publishData.error.message };
+      const errObj = publishData.error;
+      console.error('[INSTAGRAM] Publish failed:', errObj.message);
+      if (isTokenExpiredError(errObj)) {
+        await markTokenExpired(userId);
+        return { success: false, message: 'Instagram token expired. Please reconnect your account in the app.', tokenExpired: true };
+      }
+      return { success: false, message: errObj.message || 'Publish failed' };
     }
 
     await markContentAsPosted(content.id);

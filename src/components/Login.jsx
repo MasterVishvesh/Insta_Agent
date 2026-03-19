@@ -161,13 +161,6 @@ function Login({ onSwitchToSignUp }) {
             </button>
           </form>
 
-          {/* Demo Credentials */}
-          <div className="mt-6 p-4 bg-gray-50 dark:bg-gray-700/50 rounded-lg border border-gray-200 dark:border-gray-600">
-            <p className="text-xs text-gray-600 dark:text-gray-400 mb-2 font-medium">Demo Credentials:</p>
-            <p className="text-xs text-gray-500 dark:text-gray-500">Email: any@example.com</p>
-            <p className="text-xs text-gray-500 dark:text-gray-500">Password: any password</p>
-          </div>
-
           {/* Switch to Sign Up */}
           <div className="mt-6 text-center">
             <p className="text-sm text-gray-600 dark:text-gray-400">

@@ -2,6 +2,7 @@ import express from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { pool } from '../config/database.js';
+import { verifyToken } from '../middleware/auth.js';
 
 const router = express.Router();
 
@@ -71,7 +72,7 @@ router.post('/signup', async (req, res) => {
     console.log(`[SIGNUP] Generating JWT token...`);
     const token = jwt.sign(
       { userId: user.id, email: user.email },
-      process.env.JWT_SECRET || 'your-secret-key-change-in-production',
+      process.env.JWT_SECRET,
       { expiresIn: '7d' }
     );
     console.log(`[SIGNUP] ✅ Token generated`);
@@ -152,7 +153,7 @@ router.post('/login', async (req, res) => {
     console.log(`[LOGIN] Generating JWT token...`);
     const token = jwt.sign(
       { userId: user.id, email: user.email },
-      process.env.JWT_SECRET || 'your-secret-key-change-in-production',
+      process.env.JWT_SECRET,
       { expiresIn: '7d' }
     );
     console.log(`[LOGIN] ✅ Token generated successfully`);
@@ -180,22 +181,11 @@ router.post('/login', async (req, res) => {
   }
 });
 
-// Verify token (optional - for protected routes)
-router.get('/verify', async (req, res) => {
+// Verify token (protected - uses shared middleware)
+router.get('/verify', verifyToken, async (req, res) => {
   try {
-    const token = req.headers.authorization?.split(' ')[1];
-
-    if (!token) {
-      return res.status(401).json({ error: 'No token provided' });
-    }
-
-    const decoded = jwt.verify(
-      token,
-      process.env.JWT_SECRET || 'your-secret-key-change-in-production'
-    );
-
     const result = await pool.query('SELECT id, full_name, username, email FROM users WHERE id = $1', [
-      decoded.userId,
+      req.userId,
     ]);
 
     if (result.rows.length === 0) {
@@ -211,7 +201,7 @@ router.get('/verify', async (req, res) => {
       },
     });
   } catch (error) {
-    res.status(401).json({ error: 'Invalid token' });
+    res.status(500).json({ error: 'Internal server error' });
   }
 });
 

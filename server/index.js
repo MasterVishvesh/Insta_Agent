@@ -8,6 +8,7 @@ import contentRoutes from './routes/content.js';
 import instagramRoutes from './routes/instagram.js';
 import { pool, initializeDatabase } from './config/database.js';
 import { startScheduler } from './services/schedulerService.js';
+import { checkOpenAIHealth } from './services/openaiService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -15,22 +16,40 @@ const __dirname = dirname(__filename);
 // Load .env file from root directory
 dotenv.config({ path: join(__dirname, '..', '.env') });
 
+if (!process.env.JWT_SECRET?.trim()) {
+  throw new Error(
+    'FATAL: JWT_SECRET environment variable is required and must be non-empty. Set it in .env (e.g. JWT_SECRET=your-secure-random-string).'
+  );
+}
+
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-// Middleware
+// Middleware — explicit body size limit to prevent large payload abuse (e.g. 50MB base64 images)
+const bodyLimit = process.env.BODY_SIZE_LIMIT || '10mb';
 app.use(cors());
-app.use(express.json({ limit: '100mb' }));
-app.use(express.urlencoded({ extended: true, limit: '100mb' }));
+app.use(express.json({ limit: bodyLimit }));
+app.use(express.urlencoded({ extended: true, limit: bodyLimit }));
 
 // Routes
 app.use('/api/auth', authRoutes);
 app.use('/api/content', contentRoutes);
 app.use('/api/instagram', instagramRoutes);
 
-// Health check
-app.get('/api/health', (req, res) => {
-  res.json({ status: 'OK', message: 'Server is running' });
+// Health check (includes database and OpenAI)
+app.get('/api/health', async (req, res) => {
+  const result = { status: 'OK', message: 'Server is running' };
+  try {
+    await pool.query('SELECT 1');
+    result.database = 'ok';
+  } catch (err) {
+    result.database = 'error';
+    result.databaseError = err.message;
+  }
+  const openaiHealth = await checkOpenAIHealth();
+  result.openai = openaiHealth.ok ? 'ok' : 'error';
+  if (!openaiHealth.ok) result.openaiError = openaiHealth.error;
+  res.json(result);
 });
 
 // Test database connection
