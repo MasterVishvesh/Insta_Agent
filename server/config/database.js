@@ -11,8 +11,20 @@ const __dirname = dirname(__filename);
 dotenv.config({ path: join(__dirname, '..', '..', '.env') });
 
 // Create connection pool
+const isProduction = process.env.NODE_ENV === 'production';
+const isRender = !!process.env.RENDER;
+const dbSslEnabled =
+  ['true', '1', 'yes', 'on'].includes(String(process.env.DATABASE_SSL || '').trim().toLowerCase()) ||
+  isProduction ||
+  isRender;
+const dbSslRejectUnauthorized = !['false', '0', 'no', 'off'].includes(
+  String(process.env.DATABASE_SSL_REJECT_UNAUTHORIZED || '').trim().toLowerCase()
+);
+
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
+  // Render Postgres requires SSL/TLS. Keep local default as non-SSL unless enabled.
+  ...(dbSslEnabled ? { ssl: { rejectUnauthorized: dbSslRejectUnauthorized } } : {}),
   // Optional: Add connection pool settings
   max: 20, // Maximum number of clients in the pool
   idleTimeoutMillis: 30000, // Close idle clients after 30 seconds
